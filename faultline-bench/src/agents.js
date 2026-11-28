@@ -23,104 +23,129 @@ const AGENTS = [
     id: 'claude',
     name: 'Claude Code',
     bin: ['claude'],
-    args: (p, o) => ['-p', p, '--output-format', 'json', '--dangerously-skip-permissions', ...(o.model ? ['--model', o.model] : []), '--disallowedTools', 'WebSearch', 'WebFetch'],
+    effortFlag: true,
+    args: (p, o) => ['-p', p, '--output-format', 'json', '--dangerously-skip-permissions', ...(o.model ? ['--model', o.model] : []), ...(o.effort ? ['--effort', o.effort] : []), '--disallowedTools', 'WebSearch', 'WebFetch'],
     webBlocked: true,
     parseUsage: parseClaude,
+    parseModel: parseClaudeModel,
   },
   {
     id: 'codex',
     name: 'Codex CLI',
     bin: ['codex'],
-    args: (p, o) => ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', ...(o.model ? ['-m', o.model] : []), p],
+    effortFlag: true,
+    args: (p, o) => ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', ...(o.model ? ['-m', o.model] : []), ...(o.effort ? ['-c', `model_reasoning_effort=${o.effort}`] : []), p],
     webBlocked: false,
     parseUsage: parseCodex,
+    parseModel: parseCodexModel,
   },
   {
     id: 'gemini',
     name: 'Gemini CLI',
     bin: ['gemini'],
+    effortFlag: false,
     args: (p, o) => ['-p', p, '--yolo', '--output-format', 'json', ...(o.model ? ['-m', o.model] : [])],
     webBlocked: false,
     parseUsage: parseGemini,
+    parseModel: parseGeminiModel,
   },
   {
     id: 'opencode',
     name: 'OpenCode',
     bin: ['opencode'],
+    effortFlag: true,
     // --standalone: private server that exits with the run, instead of the shared background service.
-    args: (p, o) => ['run', '--standalone', '--auto', '--format', 'json', ...(o.model ? ['-m', o.model] : []), p],
+    args: (p, o) => {
+      const m = o.model ? (o.effort ? `${o.model.replace(/#.*$/, '')}#${o.effort}` : o.model) : null;
+      return ['run', '--standalone', '--auto', '--format', 'json', ...(m ? ['-m', m] : []), p];
+    },
     webBlocked: false,
     parseUsage: parseOpenCode,
+    parseModel: parseOpenCodeModel,
   },
   {
     id: 'agy',
     name: 'Antigravity CLI',
     bin: ['agy', 'antigravity'],
+    effortFlag: true,
     // agy ignores the process cwd unless the workspace is added explicitly.
-    args: (p, o) => ['-p', p, '--output-format', 'json', '--add-dir', o.workspace, '--print-timeout', `${o.timeoutSec}s`, '--dangerously-skip-permissions', ...(o.model ? ['--model', o.model] : [])],
+    args: (p, o) => ['-p', p, '--output-format', 'json', '--add-dir', o.workspace, '--print-timeout', `${o.timeoutSec}s`, '--dangerously-skip-permissions', ...(o.model ? ['--model', o.model] : []), ...(o.effort ? ['--effort', o.effort] : [])],
     webBlocked: false,
     parseUsage: parseAgy,
+    parseModel: parseAgyModel,
   },
   {
     id: 'qwen',
     name: 'Qwen Code',
     bin: ['qwen'],
     experimental: true,
+    effortFlag: false,
     args: (p, o) => ['-p', p, '--yolo', ...(o.model ? ['-m', o.model] : [])],
     webBlocked: false,
     parseUsage: parseGeneric,
+    parseModel: parseGenericModel,
   },
   {
     id: 'cursor',
     name: 'Cursor Agent',
     bin: ['cursor-agent'],
     experimental: true,
+    effortFlag: false,
     args: (p, o) => ['-p', '--force', '--trust', '--output-format', 'json', ...(o.model ? ['--model', o.model] : []), p],
     webBlocked: false,
     parseUsage: parseGeneric,
+    parseModel: parseGenericModel,
   },
   {
     id: 'copilot',
     name: 'GitHub Copilot CLI',
     bin: ['copilot'],
     experimental: true,
+    effortFlag: false,
     args: (p, o) => ['-p', p, '--allow-all-tools', ...(o.model ? ['--model', o.model] : [])],
     webBlocked: false,
     parseUsage: parseGeneric,
+    parseModel: parseGenericModel,
   },
   {
     id: 'amp',
     name: 'Amp',
     bin: ['amp'],
     experimental: true,
+    effortFlag: false,
     args: (p) => ['-x', p, '--dangerously-allow-all'],
     webBlocked: false,
     parseUsage: parseGeneric,
+    parseModel: parseGenericModel,
   },
   {
     id: 'aider',
     name: 'Aider',
     bin: ['aider'],
     experimental: true,
+    effortFlag: false,
     args: (p, o) => ['--yes-always', '--no-auto-commits', '--no-check-update', ...(o.model ? ['--model', o.model] : []), '--message', p],
     webBlocked: false,
     parseUsage: parseGeneric,
+    parseModel: parseGenericModel,
   },
   {
     id: 'goose',
     name: 'Goose',
     bin: ['goose'],
     experimental: true,
+    effortFlag: false,
     args: (p) => ['run', '-t', p],
     webBlocked: false,
     parseUsage: parseGeneric,
+    parseModel: parseGenericModel,
   },
 ];
 
 // Built-in pseudo agents for testing the harness itself (never auto-selected).
 const BUILTIN = [
-  { id: 'oracle', name: 'Oracle (reference solution)', builtin: true },
-  { id: 'noop', name: 'No-op (changes nothing)', builtin: true },
+  { id: 'oracle', name: 'Oracle (reference solution)', builtin: true, effortFlag: false },
+  { id: 'noop', name: 'No-op (changes nothing)', builtin: true, effortFlag: false },
 ];
 
 // ---------- usage parsers ----------
@@ -258,6 +283,105 @@ function parseGeneric(stdout) {
   return { inputTokens: input || null, outputTokens: output || null, costUsd: sawCost ? cost : null, turns: null };
 }
 
+// ---------- model parsers ----------
+function nonEmptyStr(v) {
+  return typeof v === 'string' && v.trim() ? v.trim() : null;
+}
+
+function topModelKey(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  let best = null;
+  let bestScore = -1;
+  for (const [k, v] of Object.entries(obj)) {
+    const key = nonEmptyStr(k);
+    if (!key) continue;
+    const t = v && typeof v === 'object' ? (v.tokens && typeof v.tokens === 'object' ? v.tokens : v) : {};
+    const score =
+      (t.inputTokens || t.input_tokens || t.input || t.prompt || 0) +
+      (t.outputTokens || t.output_tokens || t.output || t.candidates || 0) +
+      (t.cacheReadInputTokens || t.cache_read_input_tokens || t.thoughts || 0) +
+      (t.cacheCreationInputTokens || 0);
+    if (best === null || score > bestScore) {
+      best = key;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+function parseClaudeModel(stdout) {
+  const events = jsonLines(stdout);
+  const j = tryJson(stdout.trim()) || [...events].reverse().find((x) => x.type === 'result');
+  if (j) {
+    const direct = nonEmptyStr(j.model) || topModelKey(j.modelUsage);
+    if (direct) return direct;
+  }
+  for (const ev of [...events].reverse()) {
+    const m = nonEmptyStr(ev.model) || nonEmptyStr(ev.message && ev.message.model);
+    if (m) return m;
+  }
+  return null;
+}
+
+function parseCodexModel(stdout) {
+  for (const ev of jsonLines(stdout).reverse()) {
+    if (ev.type === 'item.started' || ev.type === 'item.updated' || ev.type === 'item.completed') continue;
+    const m =
+      nonEmptyStr(ev.model) ||
+      nonEmptyStr(ev.payload && ev.payload.model) ||
+      nonEmptyStr(ev.msg && ev.msg.model) ||
+      nonEmptyStr(ev.msg && ev.msg.payload && ev.msg.payload.model) ||
+      nonEmptyStr(ev.msg && ev.msg.info && ev.msg.info.model) ||
+      nonEmptyStr(ev.context && ev.context.model) ||
+      nonEmptyStr(ev.session && ev.session.model);
+    if (m) return m;
+  }
+  return null;
+}
+
+function parseOpenCodeModel(stdout) {
+  for (const ev of jsonLines(stdout).reverse()) {
+    for (const c of [ev, ev.part, ev.info, ev.message, ev.model]) {
+      if (!c || typeof c !== 'object') continue;
+      const id = nonEmptyStr(c.modelID);
+      if (id) {
+        const prov = nonEmptyStr(c.providerID);
+        return prov && !id.startsWith(`${prov}/`) ? `${prov}/${id}` : id;
+      }
+    }
+    const m = nonEmptyStr(ev.model);
+    if (m) return m;
+  }
+  return null;
+}
+
+function parseAgyModel(stdout) {
+  const objs = jsonLines(stdout);
+  const whole = tryJson(stdout.trim());
+  if (whole) objs.push(whole);
+  for (const o of objs.reverse()) {
+    const m = nonEmptyStr(o.model) || nonEmptyStr(o.usage && o.usage.model) || topModelKey(o.modelUsage);
+    if (m) return m;
+  }
+  return null;
+}
+
+function parseGeminiModel(stdout) {
+  const j = tryJson(stdout.trim());
+  return nonEmptyStr(j && j.model) || topModelKey(j && j.stats && j.stats.models) || null;
+}
+
+function parseGenericModel(stdout) {
+  const objs = jsonLines(stdout);
+  const whole = tryJson(stdout.trim());
+  if (whole) objs.push(whole);
+  for (const o of objs.reverse()) {
+    const m = nonEmptyStr(o.model);
+    if (m) return m;
+  }
+  return null;
+}
+
 // ---------- custom agents ----------
 // --agent-cmd "name=mycli -p {prompt} --yes"  (whitespace-separated; {prompt} is replaced)
 function parseCustomAgent(spec) {
@@ -273,9 +397,11 @@ function parseCustomAgent(spec) {
     name: `${id} (custom)`,
     bin: [bin],
     custom: true,
+    effortFlag: false,
     args: (p) => rest.map((a) => a.split('{prompt}').join(p)),
     webBlocked: false,
     parseUsage: parseGeneric,
+    parseModel: parseGenericModel,
   };
 }
 
@@ -363,4 +489,5 @@ module.exports = {
   findBuiltin,
   runBuiltin,
   parsers: { parseClaude, parseCodex, parseGemini, parseOpenCode, parseAgy, parseGeneric },
+  modelParsers: { parseClaudeModel, parseCodexModel, parseGeminiModel, parseOpenCodeModel, parseAgyModel, parseGenericModel },
 };

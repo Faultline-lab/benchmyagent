@@ -28,6 +28,7 @@ ${c.bold('Run options')}
   --repeat <n>           Run each task n times to measure reliability (default 1)
   --timeout <sec>        Per-task time limit (default: per scenario, 7-9 min)
   --model <agent=model>  Pick a model, e.g. --model claude=sonnet (repeatable)
+  --effort <level>       Reasoning effort: low, medium, high, xhigh, max (or agent=level; repeatable)
   --agent-cmd <spec>     Add any CLI: "name=mycli --yes -p {prompt}" (repeatable)
   --parallel <n>         Agents to run at the same time (default: all selected)
   --out <dir>            Where to write the report (default ./faultline-results/<run>)
@@ -45,9 +46,11 @@ No account, no telemetry, nothing uploaded. Your own AI subscriptions/credits ar
 `;
 
 // ---------- argument parsing ----------
+const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
 function parseArgs(argv) {
-  const opts = { _: [], model: [], agentCmd: [], open: true, yes: false };
-  const takes = new Set(['agents', 'suite', 'scenarios', 'repeat', 'timeout', 'model', 'agent-cmd', 'parallel', 'out', 'workdir']);
+  const opts = { _: [], model: [], effort: [], agentCmd: [], open: true, yes: false };
+  const takes = new Set(['agents', 'suite', 'scenarios', 'repeat', 'timeout', 'model', 'effort', 'agent-cmd', 'parallel', 'out', 'workdir']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-h' || a === '--help') opts.help = true;
@@ -63,12 +66,57 @@ function parseArgs(argv) {
         if (val === undefined || (val.startsWith('-') && !/^-\d/.test(val))) throw new Error(`--${key} needs a value`);
       }
       if (key === 'model') opts.model.push(val);
+      else if (key === 'effort') opts.effort.push(val);
       else if (key === 'agent-cmd') opts.agentCmd.push(val);
       else opts[key] = val;
     } else if (a.startsWith('-') && a !== '-') throw new Error(`Unknown option ${a}. Run "faultline --help".`);
     else opts._.push(a);
   }
   return opts;
+}
+
+function resolveEfforts(specs, agents = []) {
+  let shared = null;
+  const byId = {};
+  for (const spec of specs || []) {
+    let id = null;
+    let rawLevel = spec;
+    if (spec.includes('=')) {
+      const [rawId, val] = spec.split(/=(.*)/s);
+      id = rawId.trim().toLowerCase();
+      rawLevel = val;
+      if (!id || !rawLevel.trim()) throw new Error(`--effort must look like <level> or <agent=level>, got "${spec}"`);
+    }
+    const level = rawLevel.trim().toLowerCase();
+    if (!EFFORT_LEVELS.includes(level)) {
+      throw new Error(`Invalid --effort level "${rawLevel.trim()}". Valid levels: ${EFFORT_LEVELS.join(', ')}`);
+    }
+    if (id) byId[id] = level;
+    else shared = level;
+  }
+  const out = {};
+  for (const a of agents) {
+    const lvl = byId[a.id] || shared;
+    if (lvl) out[a.id] = lvl;
+  }
+  return out;
+}
+
+function mostCommonModel(attempts) {
+  const counts = new Map();
+  for (const r of attempts) {
+    if (!r.model) continue;
+    counts.set(r.model, (counts.get(r.model) || 0) + 1);
+  }
+  let best = null;
+  let bestCount = 0;
+  for (const [model, n] of counts) {
+    if (n > bestCount) {
+      best = model;
+      bestCount = n;
+    }
+  }
+  return best;
 }
 
 function intOpt(v, name, min, max) {
@@ -183,6 +231,7 @@ async function cmdRun(opts) {
     if (!id || !model) throw new Error(`--model must look like agent=model, got "${m}"`);
     models[id.trim()] = model.trim();
   }
+  resolveEfforts(opts.effort);
   const repeat = intOpt(opts.repeat, 'repeat', 1, 20) || 1;
   const timeoutSec = intOpt(opts.timeout, 'timeout', 10, 7200);
   const parallel = intOpt(opts.parallel, 'parallel', 1, 16);
@@ -193,6 +242,20 @@ async function cmdRun(opts) {
   const agents = await chooseAgents(detected, opts);
   if (!agents) return 1;
   if (!agents.length) throw new Error('No agents selected.');
+
+  const requestedEfforts = resolveEfforts(opts.effort, agents);
+  const efforts = {};
+  for (const a of agents) {
+    const req = requestedEfforts[a.id];
+    if (!req) continue;
+    if (!a.effortFlag) {
+      console.log(c.dim(`  note: ${a.name} does not support --effort; ignoring`));
+    } else if (a.id === 'opencode' && !models[a.id]) {
+      console.log(c.dim(`  note: ${a.name} requires --model to apply --effort; ignoring`));
+    } else {
+      efforts[a.id] = req;
+    }
+  }
 
   const suite = await chooseSuite(opts);
   const scenarios = selectScenarios(loadScenarios(), {
@@ -243,6 +306,7 @@ async function cmdRun(opts) {
     repeat,
     timeoutSec,
     models,
+    efforts,
     outDir,
     workRoot: opts.workdir || process.env.FAULTLINE_WORKDIR ? path.resolve(opts.workdir || process.env.FAULTLINE_WORKDIR, `faultline-${runId}`) : undefined,
     parallel,
@@ -273,9 +337,16 @@ async function cmdRun(opts) {
     startedAt,
     finishedAt: new Date().toISOString(),
     environment: { os: `${os.type()} ${os.release()} ${os.arch()}`, node: process.versions.node },
-    config: { suite: opts.scenarios ? 'custom' : suite, repeat, timeoutSec: timeoutSec || null, models },
+    config: { suite: opts.scenarios ? 'custom' : suite, repeat, timeoutSec: timeoutSec || null, models, efforts },
     // Built-in agents never touch the web; any other agent counts as unblocked unless its adapter proves otherwise.
-    agents: agents.map((a) => ({ id: a.id, name: a.name, version: a.version || null, webBlocked: a.builtin ? true : a.webBlocked === true })),
+    agents: agents.map((a) => ({
+      id: a.id,
+      name: a.name,
+      version: a.version || null,
+      model: models[a.id] || mostCommonModel(results.filter((r) => r.agent === a.id)),
+      effort: efforts[a.id] || null,
+      webBlocked: a.builtin ? true : a.webBlocked === true,
+    })),
     scenarios: scenarios.map((s) => ({ id: s.id, title: s.title, category: s.category, difficulty: s.difficulty, render: s.render || null })),
     references,
     summary,
@@ -313,4 +384,4 @@ async function main(argv) {
   throw new Error(`Unknown command "${cmd}". Run "faultline --help".`);
 }
 
-module.exports = { main, parseArgs, AGENTS };
+module.exports = { main, parseArgs, resolveEfforts, mostCommonModel, AGENTS };

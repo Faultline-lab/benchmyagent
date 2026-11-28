@@ -107,7 +107,7 @@ const CATEGORY_LABEL = {
 /**
  * Runs one attempt: fresh workspace -> agent -> diff -> hidden tests -> result record.
  */
-async function runAttempt({ agent, scenario, rep, workRoot, outDir, timeoutSec, model, onLine }) {
+async function runAttempt({ agent, scenario, rep, workRoot, outDir, timeoutSec, model, effort, onLine }) {
   const slug = `${agent.id}__${scenario.id}__r${rep}`;
   const workspace = path.join(workRoot, `project-${crypto.createHash('sha256').update(slug).digest('hex').slice(0, 8)}`);
   const attemptDir = path.join(outDir, 'attempts');
@@ -118,12 +118,14 @@ async function runAttempt({ agent, scenario, rep, workRoot, outDir, timeoutSec, 
   prepareWorkspace(scenario, workspace);
   const timeoutMs = (timeoutSec || scenario.timeoutSec || 600) * 1000;
   const startedAt = new Date().toISOString();
+  const configuredModel = typeof model === 'string' && model.trim() ? model.trim() : null;
+  const appliedEffort = !effort || agent.builtin || !agent.effortFlag || (agent.id === 'opencode' && !configuredModel) ? null : effort;
 
   let agentResult;
   if (agent.builtin) {
     agentResult = runBuiltin(agent, scenario, workspace);
   } else {
-    const args = agent.args(PROMPT, { model, workspace, timeoutSec: timeoutMs / 1000 });
+    const args = agent.args(PROMPT, { model: configuredModel, effort: appliedEffort, workspace, timeoutSec: timeoutMs / 1000 });
     fs.appendFileSync(logFile, `$ ${agent.bin[0]} ${args.map((a) => (a === PROMPT ? '"<prompt>"' : a)).join(' ')}\n\n`);
     agentResult = await run(agent.exe, args, {
       cwd: workspace,
@@ -140,6 +142,9 @@ async function runAttempt({ agent, scenario, rep, workRoot, outDir, timeoutSec, 
   const changes = captureDiff(workspace);
   const tests = await grade(scenario, workspace);
   const usage = agent.parseUsage ? agent.parseUsage(agentResult.stdout || '', agentResult.stderr || '') : {};
+  const detectedModel = configuredModel || agent.builtin || !agent.parseModel ? null : agent.parseModel(agentResult.stdout || '', agentResult.stderr || '') || null;
+  const attemptModel = configuredModel || detectedModel || null;
+  const modelSource = configuredModel ? 'flag' : detectedModel ? 'output' : null;
   const agentReportedError = !!usage.agentReportedError;
   const category = classify({ agentResult, tests, changes, agentReportedError });
   const reason =
@@ -166,6 +171,9 @@ async function runAttempt({ agent, scenario, rep, workRoot, outDir, timeoutSec, 
     scenario: scenario.id,
     rep,
     startedAt,
+    model: attemptModel,
+    modelSource,
+    effort: appliedEffort,
     passed: category === 'passed',
     category,
     reason,
@@ -210,7 +218,7 @@ async function renderPicture(scenario, workspace, outFile) {
  * Runs every (agent x scenario x repeat). Agents run in parallel (different providers),
  * each agent works through its own queue sequentially.
  */
-async function runBenchmark({ agents, scenarios, repeat, timeoutSec, models, outDir, workRoot, parallel, onProgress }) {
+async function runBenchmark({ agents, scenarios, repeat, timeoutSec, models = {}, efforts = {}, outDir, workRoot, parallel, onProgress }) {
   // Without git every attempt would silently look like "no changes".
   if (!which('git')) throw new Error('git is required to detect agent changes but was not found on PATH. Install git and try again.');
   const ownWorkRoot = !workRoot;
@@ -225,7 +233,7 @@ async function runBenchmark({ agents, scenarios, repeat, timeoutSec, models, out
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
   try {
-    return { results: await runQueues({ agents, scenarios, repeat, timeoutSec, models, outDir, workRoot, parallel, onProgress }) };
+    return { results: await runQueues({ agents, scenarios, repeat, timeoutSec, models, efforts, outDir, workRoot, parallel, onProgress }) };
   } finally {
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
@@ -233,7 +241,7 @@ async function runBenchmark({ agents, scenarios, repeat, timeoutSec, models, out
   }
 }
 
-async function runQueues({ agents, scenarios, repeat, timeoutSec, models, outDir, workRoot, parallel, onProgress }) {
+async function runQueues({ agents, scenarios, repeat, timeoutSec, models = {}, efforts = {}, outDir, workRoot, parallel, onProgress }) {
   const results = [];
   const queues = agents.map((agent) => {
     const jobs = [];
@@ -252,6 +260,7 @@ async function runQueues({ agents, scenarios, repeat, timeoutSec, models, outDir
         outDir,
         timeoutSec,
         model: models[job.agent.id],
+        effort: efforts[job.agent.id],
       });
       results.push(r);
       finished++;
