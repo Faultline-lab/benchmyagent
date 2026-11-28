@@ -121,8 +121,8 @@ const report = makeFixture(outDir);
 test('gallery embeds tiny PNG and SVG data URIs, puts Reference card first, and links >600 KB files', () => {
   const html = buildHtml(report, outDir);
 
-  assert.ok(html.includes('See the results'), 'missing See the results section');
-  assert.ok(html.indexOf('See the results') < html.indexOf('<h2>Leaderboard</h2>'), 'gallery must appear before Leaderboard');
+  assert.ok(html.includes('<h2>Demos</h2>'), 'missing Demos section');
+  assert.ok(html.indexOf('<h2>Demos</h2>') < html.indexOf('<h2>Performance</h2>'), 'demos must appear before the performance charts');
   assert.ok(html.includes(`data:image/png;base64,${TINY_PNG.toString('base64')}`), 'missing embedded PNG data URI');
   assert.ok(html.includes(`data:image/svg+xml;base64,${Buffer.from(TINY_SVG).toString('base64')}`), 'missing embedded SVG data URI');
 
@@ -131,7 +131,7 @@ test('gallery embeds tiny PNG and SVG data URIs, puts Reference card first, and 
   assert.ok(!html.includes(Buffer.from('a'.repeat(1024)).toString('base64')), 'large file must not be base64-embedded');
 
   // Reference card appears before the first raytracer attempt card.
-  const galleryStart = html.indexOf('See the results');
+  const galleryStart = html.indexOf('<h2>Demos</h2>');
   const rayBlock = html.slice(galleryStart, html.indexOf('Spinning hexagon', galleryStart));
   const refPos = rayBlock.indexOf('Reference');
   const firstAttemptPos = rayBlock.indexOf('Claude Code');
@@ -140,10 +140,10 @@ test('gallery embeds tiny PNG and SVG data URIs, puts Reference card first, and 
 
 test('gallery cards show PASS/FAIL badges, run N, tests, failure category, time, renderError, and clickable picture', () => {
   const html = buildHtml(report, outDir);
-  const galleryHtml = html.slice(html.indexOf('See the results'), html.indexOf('<h2>Leaderboard</h2>'));
+  const galleryHtml = html.slice(html.indexOf('<h2>Demos</h2>'), html.indexOf('<h2>Performance</h2>'));
 
-  assert.match(galleryHtml, />\s*PASS\s*</);
-  assert.match(galleryHtml, />\s*FAIL\s*</);
+  assert.ok(galleryHtml.includes('Passed'), 'missing Passed status');
+  assert.ok(galleryHtml.includes('Failed'), 'missing Failed status');
   assert.ok(galleryHtml.includes('run 1') && galleryHtml.includes('run 2'), 'missing run N label when repeat > 1');
   assert.ok(galleryHtml.includes('4/4'), 'missing passing test count');
   assert.ok(galleryHtml.includes('2/4'), 'missing failing test count');
@@ -160,13 +160,13 @@ test('web lookups show badge with evidence tooltip in gallery & details, leaderb
   assert.ok(html.includes('WebSearch: &quot;raytracer shadow &lt;script&gt;&quot;'), 'missing escaped web evidence tooltip');
   assert.ok(html.includes('Web lookups'), 'missing Web lookups leaderboard column');
 
-  const galleryHtml = html.slice(html.indexOf('See the results'), html.indexOf('<h2>Leaderboard</h2>'));
-  const detailsHtml = html.slice(html.indexOf('<h2>Every attempt</h2>'));
+  const galleryHtml = html.slice(html.indexOf('<h2>Demos</h2>'), html.indexOf('<h2>Performance</h2>'));
+  const detailsHtml = html.slice(html.indexOf('<h2>Every run</h2>'));
   assert.ok(galleryHtml.includes('looked up the web'), 'gallery card missing web lookup badge');
   assert.ok(detailsHtml.includes('looked up the web'), 'attempt details missing web lookup badge');
 
   // Unblocked agents listed under leaderboard; Claude Code (webBlocked: true) must NOT be listed as unblocked.
-  const afterTable = html.slice(html.indexOf('</table>'), html.indexOf('<h2>Scenario matrix</h2>'));
+  const afterTable = html.slice(html.indexOf('</table>'), html.indexOf('<h2>Cost and tokens</h2>'));
   assert.ok(afterTable.includes('Codex &lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;CLI&quot;'));
   assert.ok(!afterTable.includes('Claude Code'), 'webBlocked agent should not be listed as unable to block web search');
 });
@@ -186,7 +186,7 @@ test('reliability metrics from summarizeAll appear in leaderboard, results.json,
   assert.strictEqual(codexRow.metrics.timePerSolveMs, null);
 
   const html = buildHtml(report, outDir);
-  const lb = html.slice(html.indexOf('<h2>Leaderboard</h2>'), html.indexOf('<h2>Scenario matrix</h2>'));
+  const lb = html.slice(html.indexOf('<h2>Performance</h2>'), html.indexOf('<h2>Cost and tokens</h2>'));
   assert.ok(lb.includes('Same result every run'), 'Consistent must be renamed to Same result every run');
   assert.ok(lb.includes('Solved every run'), 'missing Solved every run column');
   assert.ok(lb.includes('Solved at least once'), 'missing Solved at least once column');
@@ -237,5 +237,5 @@ test('render paths outside the output folder are never read or embedded', () => 
 test('clicking a picture opens the file, and each image is embedded once', () => {
   const html = buildHtml(report, outDir);
   assert.ok(!/href="data:/.test(html), 'no data: URI links');
-  assert.match(html, /class="render-link" href="[^"]+\.(svg|png)"/);
+  assert.match(html, /class="pic-link" href="[^"]+\.(svg|png)"/);
 });
