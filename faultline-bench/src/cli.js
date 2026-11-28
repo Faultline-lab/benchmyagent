@@ -244,6 +244,10 @@ async function cmdRun(opts) {
   if (!agents.length) throw new Error('No agents selected.');
 
   const requestedEfforts = resolveEfforts(opts.effort, agents);
+  for (const spec of opts.effort) {
+    const id = spec.includes('=') ? spec.split('=')[0].trim().toLowerCase() : null;
+    if (id && !agents.some((a) => a.id === id)) console.log(c.dim(`  note: --effort ${spec} names an agent that is not selected; ignoring`));
+  }
   const efforts = {};
   for (const a of agents) {
     const req = requestedEfforts[a.id];

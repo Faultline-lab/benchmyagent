@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { run, runSync, which, rmrf, killAll } = require('./util');
-const { PROMPT, runBuiltin } = require('./agents');
+const { PROMPT, runBuiltin, configDefaults } = require('./agents');
 const { detectWebLookup } = require('./websearch');
 
 // Neutral identity and names: the agent can read the git log and its folder path, and anything that names
@@ -143,8 +143,12 @@ async function runAttempt({ agent, scenario, rep, workRoot, outDir, timeoutSec, 
   const tests = await grade(scenario, workspace);
   const usage = agent.parseUsage ? agent.parseUsage(agentResult.stdout || '', agentResult.stderr || '') : {};
   const detectedModel = configuredModel || agent.builtin || !agent.parseModel ? null : agent.parseModel(agentResult.stdout || '', agentResult.stderr || '') || null;
-  const attemptModel = configuredModel || detectedModel || null;
-  const modelSource = configuredModel ? 'flag' : detectedModel ? 'output' : null;
+  // Neither --model nor the output named it: fall back to the default in the CLI's own config file.
+  const fromConfig = agent.builtin ? { model: null, effort: null } : configDefaults(agent.id);
+  const attemptModel = configuredModel || detectedModel || fromConfig.model || null;
+  const modelSource = configuredModel ? 'flag' : detectedModel ? 'output' : fromConfig.model ? 'config' : null;
+  const attemptEffort = appliedEffort || fromConfig.effort || null;
+  const effortSource = appliedEffort ? 'flag' : fromConfig.effort ? 'config' : null;
   const agentReportedError = !!usage.agentReportedError;
   const category = classify({ agentResult, tests, changes, agentReportedError });
   const reason =
@@ -173,7 +177,8 @@ async function runAttempt({ agent, scenario, rep, workRoot, outDir, timeoutSec, 
     startedAt,
     model: attemptModel,
     modelSource,
-    effort: appliedEffort,
+    effort: attemptEffort,
+    effortSource,
     passed: category === 'passed',
     category,
     reason,

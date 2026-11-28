@@ -328,3 +328,35 @@ test('CLI prints one-line notice for unsupported --effort and populates report.a
   assert.strictEqual(report.attempts[0].modelSource, 'output');
   assert.strictEqual(report.attempts[0].effort, null);
 });
+
+test('default model and effort come from each CLI config when the output does not name them', () => {
+  const { configDefaults } = require('../src/agents');
+  const home = fs.mkdtempSync(path.join(__dirname, '.tmp-home-'));
+  try {
+    assert.deepStrictEqual(configDefaults('codex', home), { model: null, effort: null });
+    fs.mkdirSync(path.join(home, '.codex'));
+    fs.writeFileSync(
+      path.join(home, '.codex', 'config.toml'),
+      'model = "gpt-test"\nmodel_reasoning_effort = "high"\n\n[profiles.other]\nmodel = "not-this-one"\n'
+    );
+    assert.deepStrictEqual(configDefaults('codex', home), { model: 'gpt-test', effort: 'high' });
+    fs.mkdirSync(path.join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.gemini', 'antigravity-cli', 'settings.json'), JSON.stringify({ defaultModel: 'gemini-test-high' }));
+    assert.deepStrictEqual(configDefaults('agy', home), { model: 'gemini-test-high', effort: null });
+    assert.deepStrictEqual(configDefaults('opencode', home), { model: null, effort: null });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('--effort for an agent that is not selected is reported, not silently dropped', () => {
+  const { spawnSync } = require('node:child_process');
+  const out = fs.mkdtempSync(path.join(__dirname, '.tmp-effort-'));
+  try {
+    const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', 'faultline.js'), 'run', '--agents', 'oracle', '--scenarios', 'pagination-off-by-one', '--effort', 'codex=high', '-y', '--no-open', '--out', out], { encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.match(r.stdout, /--effort codex=high names an agent that is not selected/);
+  } finally {
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+});

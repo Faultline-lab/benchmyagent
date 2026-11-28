@@ -42,14 +42,16 @@ function agentConfig(report, id) {
   const declared = (report.agents || []).find((a) => a.id === id) || {};
   const mine = report.attempts.filter((a) => a.agent === id);
   const model = declared.model || mostCommon(mine.map((a) => a.model)) || (report.config.models || {})[id] || null;
-  const effort = declared.effort || mostCommon(mine.map((a) => a.effort)) || (report.config.effort || {})[id] || null;
+  const effort = declared.effort || mostCommon(mine.map((a) => a.effort)) || (report.config.efforts || {})[id] || null;
   const builtin = BUILTIN.some((b) => b.id === id);
-  return { model, effort, builtin, version: declared.version || null };
+  // 'config' means the CLI never printed it and the value is the default from its own config file.
+  const fromConfig = mine.some((a) => a.model === model && a.modelSource === 'config');
+  return { model, effort, builtin, fromConfig, version: declared.version || null };
 }
 
 function configText(cfg) {
   if (cfg.builtin) return 'built-in, no AI';
-  const model = cfg.model || 'default model';
+  const model = cfg.model ? `${cfg.model}${cfg.fromConfig ? ' (CLI default)' : ''}` : 'model not reported';
   return cfg.effort ? `${model} · ${cfg.effort} effort` : model;
 }
 

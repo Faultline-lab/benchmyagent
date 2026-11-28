@@ -479,8 +479,43 @@ function runBuiltin(agent, scenario, workspace) {
   return { code: 0, stdout: '', stderr: '', timedOut: false, durationMs: Date.now() - started };
 }
 
+
+/**
+ * Some CLIs (Codex, agy) never print the model they used. Their own config file holds the default the user
+ * set, so read it (read-only) when no --model was given and the output names none. Unknown -> null, never a guess.
+ */
+function configDefaults(agentId, home = require('node:os').homedir()) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const read = (file) => {
+    try {
+      return fs.readFileSync(file, 'utf8');
+    } catch {
+      return null;
+    }
+  };
+  if (agentId === 'codex') {
+    const text = read(path.join(process.env.CODEX_HOME || path.join(home, '.codex'), 'config.toml'));
+    if (!text) return { model: null, effort: null };
+    const top = text.split(/^\s*\[/m)[0]; // only top-level keys, not [profiles.*]
+    const key = (k) => (top.match(new RegExp(`^\\s*${k}\\s*=\\s*"([^"]+)"`, 'm')) || [])[1] || null;
+    return { model: key('model'), effort: key('model_reasoning_effort') };
+  }
+  if (agentId === 'agy') {
+    const text = read(path.join(home, '.gemini', 'antigravity-cli', 'settings.json'));
+    try {
+      const model = text ? JSON.parse(text).defaultModel : null;
+      return { model: typeof model === 'string' && model ? model : null, effort: null };
+    } catch {
+      return { model: null, effort: null };
+    }
+  }
+  return { model: null, effort: null };
+}
+
 module.exports = {
   PROMPT,
+  configDefaults,
   AGENTS,
   BUILTIN,
   detectAgents,
