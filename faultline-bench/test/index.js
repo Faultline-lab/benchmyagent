@@ -1,7 +1,18 @@
 'use strict';
 
-// `node --test test/` resolves the directory to this file on Node 22+, while
-// Node 18/20 search the directory for *.test.js. Loading every suite here keeps
-// both working and means a new test file can never be skipped by accident.
+// Node's test runner isolates each file in its own child process. app-server.test.js
+// replaces process.env.PATH while it runs, so requiring every suite into one process
+// breaks git/node lookups in the other files. Pass the files explicitly instead of a
+// directory or shell glob: that works on Windows and on Node 18.19 through 24.
 const fs = require('node:fs');
-for (const f of fs.readdirSync(__dirname).filter((n) => n.endsWith('.test.js')).sort()) require(`./${f}`);
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const files = fs
+  .readdirSync(__dirname)
+  .filter((name) => name.endsWith('.test.js'))
+  .sort()
+  .map((name) => path.join(__dirname, name));
+
+const run = spawnSync(process.execPath, ['--test', ...files], { stdio: 'inherit' });
+process.exit(run.status === null ? 1 : run.status);

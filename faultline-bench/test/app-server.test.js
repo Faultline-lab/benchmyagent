@@ -1,6 +1,6 @@
 'use strict';
 
-const { test, before, after } = require('node:test');
+const { test, before, after, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -228,6 +228,10 @@ function alive(pid) {
     return err.code === 'EPERM';
   }
 }
+
+// Suite-scoped so the temporary PATH in before() cannot leak into tests from other
+// files if a runner ever loads this file in a shared process.
+describe('app server', () => {
 
 before(async () => {
   root = fs.mkdtempSync(path.join(__dirname, '.tmp-app-server-'));
@@ -1004,4 +1008,6 @@ test('close() stops the active run and persists it as stopped', async () => {
 
   const run = JSON.parse(fs.readFileSync(path.join(closeDir, id, 'run.json'), 'utf8'));
   assert.equal(run.status, 'stopped');
+});
+
 });
