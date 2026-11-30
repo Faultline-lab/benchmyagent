@@ -8,38 +8,20 @@
   --ink-2: #5c5e66;
   --line: #e2e3e8;
   --line-strong: #c7c9d1;
-  --accent: #257de0;
-  --accent-soft: rgba(37, 125, 224, 0.1);
+  --accent: #1b64bc;
+  --accent-soft: rgba(27, 100, 188, 0.1);
+  --primary-bg: #1b64bc;
+  --primary-ink: #ffffff;
   --ok: #0a7d1f;
   --ok-soft: rgba(10, 125, 31, 0.1);
   --bad: #c62f30;
   --bad-soft: rgba(198, 47, 48, 0.1);
+  --danger-bg: #c62f30;
+  --danger-ink: #ffffff;
   --warn: #a26200;
   --warn-soft: rgba(162, 98, 0, 0.12);
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --bg: #0c0c0e;
-    --surface: #141417;
-    --surface-2: #1c1c21;
-    --surface-hover: #25252b;
-    --ink: #ededf0;
-    --ink-2: #9b9da6;
-    --line: #27272d;
-    --line-strong: #3e3f47;
-    --accent: #338ced;
-    --accent-soft: rgba(51, 140, 237, 0.15);
-    --ok: #53c556;
-    --ok-soft: rgba(83, 197, 86, 0.14);
-    --bad: #eb6263;
-    --bad-soft: rgba(235, 98, 99, 0.15);
-    --warn: #fbb315;
-    --warn-soft: rgba(251, 179, 21, 0.14);
-  }
 }
 
 :root[data-theme="dark"] {
@@ -52,12 +34,16 @@
   --ink-2: #9b9da6;
   --line: #27272d;
   --line-strong: #3e3f47;
-  --accent: #338ced;
-  --accent-soft: rgba(51, 140, 237, 0.15);
+  --accent: #63a9f7;
+  --accent-soft: rgba(99, 169, 247, 0.15);
+  --primary-bg: #1b64bc;
+  --primary-ink: #ffffff;
   --ok: #53c556;
   --ok-soft: rgba(83, 197, 86, 0.14);
-  --bad: #eb6263;
-  --bad-soft: rgba(235, 98, 99, 0.15);
+  --bad: #f07171;
+  --bad-soft: rgba(240, 113, 113, 0.15);
+  --danger-bg: #c62f30;
+  --danger-ink: #ffffff;
   --warn: #fbb315;
   --warn-soft: rgba(251, 179, 21, 0.14);
 }
@@ -76,7 +62,6 @@ html, body {
   background: var(--bg);
   color: var(--ink);
   font: 13px/1.45 var(--font-sans);
-  overflow-x: hidden;
 }
 
 .sr-only {
@@ -94,8 +79,8 @@ html, body {
   position: absolute;
   left: -9999px;
   top: 4px;
-  background: var(--accent);
-  color: #fff;
+  background: var(--primary-bg);
+  color: var(--primary-ink);
   padding: 6px 10px;
   border-radius: 4px;
   z-index: 100;
@@ -151,6 +136,8 @@ a:hover {
   align-items: center;
   gap: 12px;
   min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .brand {
@@ -223,6 +210,7 @@ main {
   max-width: 1480px;
   margin: 0 auto;
   padding: 16px;
+  min-width: 0;
 }
 
 .page-head {
@@ -242,11 +230,30 @@ main {
   text-wrap: balance;
 }
 
+h2 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+  text-wrap: balance;
+}
+
+h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
 .page-actions {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.page-actions > * {
+  max-width: 100%;
+  min-width: 0;
 }
 
 /* Controls & Inputs */
@@ -289,20 +296,20 @@ button, .btn, input, select, textarea {
 }
 
 .btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #ffffff;
+  background: var(--primary-bg);
+  border-color: var(--primary-bg);
+  color: var(--primary-ink);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: #1e6bc4;
-  border-color: #1e6bc4;
+  background: #16539e;
+  border-color: #16539e;
 }
 
 .btn-danger {
-  background: var(--bad);
-  border-color: var(--bad);
-  color: #ffffff;
+  background: var(--danger-bg);
+  border-color: var(--danger-bg);
+  color: var(--danger-ink);
 }
 
 .btn-danger:hover:not(:disabled) {
@@ -336,6 +343,8 @@ textarea {
   border-radius: 5px;
   padding: 5px 8px;
   font-size: 13px;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .compact-select {
@@ -450,7 +459,7 @@ textarea {
 
 .run-title-group h1 {
   margin: 0;
-  font-size: 17px;
+  font-size: 18px;
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -593,9 +602,13 @@ textarea {
 
 .col-menu-panel {
   position: absolute;
-  right: 0;
+  left: 0;
+  right: auto;
   top: calc(100% + 4px);
-  min-width: 220px;
+  min-width: min(220px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: 60vh;
+  overflow-y: auto;
   padding: 8px;
   background: var(--surface);
   border: 1px solid var(--line-strong);
@@ -604,6 +617,11 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.col-menu.align-right .col-menu-panel {
+  left: auto;
+  right: 0;
 }
 
 .col-check {
@@ -617,7 +635,7 @@ textarea {
 /* Charts strip */
 .charts-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   gap: 10px;
   margin-bottom: 10px;
 }
@@ -710,7 +728,11 @@ textarea {
   z-index: 3;
   background: var(--surface-2);
   padding: 8px 10px;
-  min-width: 185px;
+  min-width: 224px;
+}
+
+.matrix-table.density-compact thead th {
+  min-width: 170px;
 }
 
 .matrix-table .task-col {
@@ -829,11 +851,125 @@ textarea {
 
 .cell-thumb {
   display: block;
-  width: 96px;
-  height: 64px;
+  width: 200px;
+  height: auto;
+  max-height: 150px;
   object-fit: contain;
   border: 1px solid var(--line);
   border-radius: 4px;
+  background: var(--surface-2);
+}
+
+.matrix-table.density-compact .cell-thumb {
+  width: 120px;
+  max-height: 84px;
+}
+
+/* Pictures gallery view */
+.pic-gallery {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.pic-gallery-task {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 12px;
+}
+
+.pic-gallery-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.pic-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  gap: 12px;
+}
+
+.pic-card-btn {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.12s, border-color 0.12s;
+}
+
+.pic-card-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-strong);
+}
+
+.pic-card-btn img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 320px;
+  object-fit: contain;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+.pic-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+
+/* Compare table */
+.compare-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.compare-table th {
+  white-space: normal;
+  min-width: 150px;
+  max-width: 240px;
+  overflow-wrap: anywhere;
+}
+
+.compare-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--surface-2);
+}
+
+.compare-table .task-col {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  min-width: 160px;
+  max-width: 240px;
+  background: var(--surface);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border-right: 1px solid var(--line);
+}
+
+.compare-table thead th.task-col {
+  z-index: 4;
   background: var(--surface-2);
 }
 
@@ -850,8 +986,24 @@ textarea {
 /* New Run Form */
 .form-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
   gap: 12px;
+}
+
+.agent-group {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.not-installed-details {
+  margin-top: 10px;
+}
+
+.not-installed-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--ink-2);
 }
 
 .agent-row {
@@ -1109,7 +1261,7 @@ textarea {
 
 .pic-compare {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
   gap: 12px;
 }
 
@@ -1167,7 +1319,8 @@ textarea {
   main { padding: 10px; }
   .topbar { padding: 6px 10px; }
   .matrix-table .task-col { min-width: 140px; max-width: 170px; }
-  .matrix-table thead th { min-width: 155px; }
+  .matrix-table thead th { min-width: 220px; }
+  .matrix-table.density-compact thead th { min-width: 155px; }
   .kv-grid { grid-template-columns: 1fr; }
 }
 

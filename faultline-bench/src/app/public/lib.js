@@ -12,6 +12,12 @@ export const CATEGORY_LABELS = {
 };
 
 const ERROR_CATEGORIES = new Set(['timeout', 'agent_error', 'no_changes', 'broken_code']);
+const ENV_ERROR_CATEGORIES = new Set(['timeout', 'agent_error']);
+
+export function shortcutHint(platform = '', userAgent = '') {
+  const s = `${platform || ''} ${userAgent || ''}`;
+  return /mac|iphone|ipad|ipod/i.test(s) ? '⌘K' : 'Ctrl K';
+}
 
 // ---------- Math & Formatting ----------
 
@@ -123,6 +129,7 @@ export function parseRunParams(input) {
   const maxTime = rawTime !== null && rawTime !== '' && Number.isFinite(Number(rawTime)) ? Number(rawTime) : null;
   const density = get('density') === 'compact' ? 'compact' : 'comfortable';
   const charts = get('charts') === '1' || get('charts') === 'true';
+  const pictures = get('pictures') === '1' || get('pictures') === 'true';
   const cmp = get('cmp') || '';
   const hideRaw = get('hide') || '';
   const hide = hideRaw ? hideRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
@@ -130,7 +137,7 @@ export function parseRunParams(input) {
   const dir = get('dir') === 'desc' ? 'desc' : 'asc';
   const colA = get('colA') || '';
   const colB = get('colB') || '';
-  return { mode, q, regex, maxCost, maxTime, density, charts, cmp, hide, sort, dir, colA, colB };
+  return { mode, q, regex, maxCost, maxTime, density, charts, pictures, cmp, hide, sort, dir, colA, colB };
 }
 
 export function buildRunHash(runId, state) {
@@ -143,6 +150,7 @@ export function buildRunHash(runId, state) {
   if (s.maxTime != null && Number.isFinite(s.maxTime)) p.set('maxTime', String(s.maxTime));
   if (s.density === 'compact') p.set('density', 'compact');
   if (s.charts) p.set('charts', '1');
+  if (s.pictures) p.set('pictures', '1');
   if (s.cmp) p.set('cmp', s.cmp);
   if (Array.isArray(s.hide) && s.hide.length) p.set('hide', s.hide.join(','));
   if (s.sort && s.sort !== 'task') p.set('sort', s.sort);
@@ -325,11 +333,22 @@ export function hydrateRun(runId, apiData) {
     };
   }
 
-  let live = createLiveRunState({ id: runId, name: data.name || '', status: data.status || 'running' });
+  let live = createLiveRunState({
+    id: runId,
+    name: data.name || '',
+    status: data.status || 'running',
+    agents: Array.isArray(data.agents) ? data.agents : [],
+    scenarios: Array.isArray(data.scenarios) ? data.scenarios.map((s) => (typeof s === 'string' ? { id: s, title: s } : s)) : [],
+    repeat: data.repeat || 1,
+    total: data.total || 0,
+    finished: data.finished || 0,
+  });
   for (const ev of data.events || []) {
     live = reduceRunEvent(live, ev);
   }
   if (data.status) live.status = data.status;
+  if (typeof data.total === 'number' && data.total > live.total) live.total = data.total;
+  if (typeof data.finished === 'number' && data.finished > live.finished) live.finished = data.finished;
   return {
     ...live,
     attempts: [...live.attempts.values()],
@@ -416,15 +435,16 @@ export function buildMatrix(runModel, notesList = []) {
     if (!mine.length) {
       const m = ag.model || null;
       const e = ag.effort || null;
+      const isBuiltin = !!ag.builtin || ag.id === 'oracle' || ag.id === 'noop';
       const key = columnKey(ag.id, m, e);
       colMap.set(key, {
         key,
         agentId: ag.id,
         agentName: ag.name || ag.id,
-        builtin: !!ag.builtin || ag.id === 'oracle' || ag.id === 'noop',
+        builtin: isBuiltin,
         model: m,
         effort: e,
-        modelLabel: m || 'not reported',
+        modelLabel: m || (isBuiltin ? 'no AI' : 'not reported'),
         effortLabel: e || '',
       });
     }
@@ -434,16 +454,17 @@ export function buildMatrix(runModel, notesList = []) {
     const ag = agentMeta.get(a.agent) || {};
     const m = a.model || ag.model || null;
     const e = a.effort || ag.effort || null;
+    const isBuiltin = !!ag.builtin || a.agent === 'oracle' || a.agent === 'noop';
     const key = columnKey(a.agent, m, e);
     if (!colMap.has(key)) {
       colMap.set(key, {
         key,
         agentId: a.agent,
         agentName: ag.name || a.agent,
-        builtin: !!ag.builtin || a.agent === 'oracle' || a.agent === 'noop',
+        builtin: isBuiltin,
         model: m,
         effort: e,
-        modelLabel: m || 'not reported',
+        modelLabel: m || (isBuiltin ? 'no AI' : 'not reported'),
         effortLabel: e || '',
       });
     }
@@ -464,10 +485,13 @@ export function buildMatrix(runModel, notesList = []) {
   };
 
   // Compute full unfiltered column totals
+  const repeatCount = Number(model.repeat || model.config?.repeat || 1) || 1;
   const columns = [...colMap.values()].map((col) => {
-    const mine = attempts.filter((a) => getColKeyForAttempt(a) === col.key && a.state === 'done');
+    const allForCol = attempts.filter((a) => getColKeyForAttempt(a) === col.key);
+    const mine = allForCol.filter((a) => a.state === 'done');
     const passed = mine.filter((a) => a.passed).length;
     const total = mine.length;
+    const planned = Math.max(total, allForCol.length, scenarios.length * repeatCount);
     const durations = mine.map((a) => a.durationMs).filter((d) => d != null);
     const costs = mine.map((a) => a.costUsd).filter((c) => c != null);
     const toks = mine.map((a) => a.tokens).filter((t) => t != null);
@@ -476,6 +500,7 @@ export function buildMatrix(runModel, notesList = []) {
       ...col,
       passed,
       total,
+      planned,
       passRate: total ? passed / total : null,
       ci: total ? wilsonCI(passed, total) : null,
       avgDurationMs: durations.length ? durations.reduce((x, y) => x + y, 0) / durations.length : null,
@@ -542,6 +567,7 @@ export function buildMatrix(runModel, notesList = []) {
         colKey: col.key,
         agentId: col.agentId,
         agentName: col.agentName,
+        builtin: col.builtin,
         model: mostCommonNonEmpty(cellAttempts.map((a) => a.model)) || col.model,
         effort: mostCommonNonEmpty(cellAttempts.map((a) => a.effort)) || col.effort,
         attempts: cellAttempts,
@@ -733,6 +759,25 @@ export function sortRuns(runs, key = 'startedAt', dir = 'desc') {
 
 // ---------- Compare ----------
 
+export function selectCompareIds(urlIds, availableRuns = []) {
+  const validSet = availableRuns && availableRuns.length
+    ? new Set(availableRuns.map((r) => r.id))
+    : null;
+  const seen = new Set();
+  const out = [];
+  for (const raw of urlIds || []) {
+    const id = String(raw || '').trim();
+    if (!id || seen.has(id)) continue;
+    if (validSet && !validSet.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  if (!out.length && availableRuns && availableRuns.length >= 2) {
+    return [availableRuns[0].id, availableRuns[1].id];
+  }
+  return out;
+}
+
 export function compareColumns(baseMatrix, otherMatrix) {
   const badges = new Map();
   if (!baseMatrix || !otherMatrix) return badges;
@@ -798,6 +843,7 @@ export function buildLeaderboard(runDetailsList) {
           effort: effort || null,
           attempts: 0,
           passed: 0,
+          errors: 0,
           tasks: new Set(),
           durations: [],
           tokensTotal: 0,
@@ -808,10 +854,7 @@ export function buildLeaderboard(runDetailsList) {
         });
       }
       const g = groups.get(key);
-      g.attempts++;
-      if (a.passed) g.passed++;
-      if (a.scenario) g.tasks.add(a.scenario);
-      if (a.durationMs != null) g.durations.push(a.durationMs);
+      if (run.id || run.runId) g.runs.add(run.id || run.runId);
       if (a.tokens != null) {
         g.tokensTotal += a.tokens;
         g.hasTokens = true;
@@ -820,44 +863,89 @@ export function buildLeaderboard(runDetailsList) {
         g.costTotal += a.costUsd;
         g.hasCost = true;
       }
-      if (run.id || run.runId) g.runs.add(run.id || run.runId);
+
+      const isError = !a.passed && (ENV_ERROR_CATEGORIES.has(a.category) || a.agentReportedError === true);
+      if (isError) {
+        g.errors++;
+        continue;
+      }
+
+      g.attempts++;
+      if (a.passed) g.passed++;
+      if (a.scenario) g.tasks.add(a.scenario);
+      if (a.durationMs != null) g.durations.push(a.durationMs);
     }
   }
 
-  return [...groups.values()]
-    .map((g) => {
-      const uniqueTasks = g.tasks.size;
-      const solveRate = g.attempts ? g.passed / g.attempts : null;
-      const ci = wilsonCI(g.passed, g.attempts);
-      return {
-        key: g.key,
-        agentId: g.agentId,
-        agentName: g.agentName,
-        model: g.model,
-        modelLabel: g.modelLabel,
-        effort: g.effort,
-        attempts: g.attempts,
-        passed: g.passed,
-        uniqueTasks,
-        runCount: g.runs.size,
-        solveRate,
-        ci,
-        medianDurationMs: median(g.durations),
-        totalTokens: g.hasTokens ? g.tokensTotal : null,
-        totalCost: g.hasCost ? g.costTotal : null,
-        costPerSolve: g.hasCost && g.passed > 0 ? g.costTotal / g.passed : null,
-        // Under 5 tasks x 3 repeats (= 15 attempts across at least 5 distinct tasks)
-        lowSample: uniqueTasks < 5 || g.attempts < 15,
-      };
-    })
-    .sort((a, b) => (b.solveRate ?? -1) - (a.solveRate ?? -1) || b.attempts - a.attempts);
+  const entries = [...groups.values()].map((g) => {
+    const uniqueTasks = g.tasks.size;
+    const solveRate = g.attempts ? g.passed / g.attempts : null;
+    const ci = g.attempts ? wilsonCI(g.passed, g.attempts) : null;
+    const lowSample = g.attempts > 0 && (uniqueTasks < 5 || g.attempts < 15);
+    return {
+      key: g.key,
+      agentId: g.agentId,
+      agentName: g.agentName,
+      model: g.model,
+      modelLabel: g.modelLabel,
+      effort: g.effort,
+      attempts: g.attempts,
+      passed: g.passed,
+      errors: g.errors,
+      uniqueTasks,
+      runIds: [...g.runs],
+      runCount: g.runs.size,
+      solveRate,
+      noValidRuns: g.attempts === 0,
+      ci,
+      medianDurationMs: median(g.durations),
+      totalTokens: g.hasTokens ? g.tokensTotal : null,
+      totalCost: g.hasCost ? g.costTotal : null,
+      costPerSolve: g.hasCost && g.passed > 0 ? g.costTotal / g.passed : null,
+      // Under 5 tasks x 3 repeats (= 15 attempts across at least 5 distinct tasks)
+      lowSample,
+      rank: null,
+    };
+  });
+
+  const tierOf = (e) => (e.attempts === 0 ? 2 : e.lowSample ? 1 : 0);
+  entries.sort((a, b) => {
+    const ta = tierOf(a);
+    const tb = tierOf(b);
+    if (ta !== tb) return ta - tb;
+    if (ta === 2) return a.errors - b.errors || a.agentName.localeCompare(b.agentName);
+    return (b.solveRate ?? -1) - (a.solveRate ?? -1) || b.attempts - a.attempts || a.agentName.localeCompare(b.agentName);
+  });
+
+  let rankedIdx = 0;
+  let prevRate = null;
+  let prevRank = null;
+  for (const e of entries) {
+    if (e.attempts === 0 || e.lowSample) {
+      e.rank = null;
+      continue;
+    }
+    rankedIdx++;
+    if (prevRate !== null && Math.abs(e.solveRate - prevRate) < 1e-9) {
+      e.rank = prevRank;
+    } else {
+      e.rank = rankedIdx;
+      prevRate = e.solveRate;
+      prevRank = rankedIdx;
+    }
+  }
+
+  return entries;
 }
 
 export function sortLeaderboard(entries, key = 'solveRate', dir = 'desc') {
   const mult = dir === 'desc' ? -1 : 1;
   return [...entries].sort((a, b) => {
+    if (a.attempts === 0 && b.attempts > 0) return 1;
+    if (b.attempts === 0 && a.attempts > 0) return -1;
     if (key === 'name') return a.agentName.localeCompare(b.agentName) * mult;
     if (key === 'attempts') return (a.attempts - b.attempts) * mult;
+    if (key === 'errors') return (a.errors - b.errors) * mult;
     if (key === 'medianDurationMs') {
       return ((a.medianDurationMs ?? Number.MAX_SAFE_INTEGER) - (b.medianDurationMs ?? Number.MAX_SAFE_INTEGER)) * mult;
     }

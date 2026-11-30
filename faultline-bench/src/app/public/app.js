@@ -20,6 +20,8 @@ import {
   parseHash,
   parseRunParams,
   reduceRunEvent,
+  selectCompareIds,
+  shortcutHint,
   sortLeaderboard,
   sortMatrixRows,
   sortRuns,
@@ -69,6 +71,22 @@ let dialogContext = null;
 
 // ---------- DOM & API Helpers ----------
 
+function appendChildren(el, children) {
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    if (typeof child === 'string' || typeof child === 'number') {
+      el.append(document.createTextNode(String(child)));
+    } else {
+      el.append(child);
+    }
+  }
+}
+
+function setChildren(el, ...children) {
+  el.replaceChildren();
+  appendChildren(el, children);
+}
+
 function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
   if (attrs) {
@@ -86,15 +104,22 @@ function h(tag, attrs = {}, ...children) {
       }
     }
   }
-  for (const child of children.flat()) {
-    if (child === null || child === undefined || child === false) continue;
-    if (typeof child === 'string' || typeof child === 'number') {
-      el.append(document.createTextNode(String(child)));
-    } else {
-      el.append(child);
-    }
-  }
+  appendChildren(el, children);
   return el;
+}
+
+function notReportedNode(label = 'not reported') {
+  return h('span', {}, h('span', { 'aria-hidden': 'true' }, '—'), h('span', { className: 'sr-only' }, label));
+}
+
+function costNode(usd, isBuiltin = false) {
+  if (typeof usd === 'number' && Number.isFinite(usd)) return fmtCost(usd);
+  return isBuiltin ? 'no AI' : notReportedNode('not reported');
+}
+
+function tokensNode(tokens, isBuiltin = false) {
+  if (typeof tokens === 'number' && Number.isFinite(tokens)) return fmtTokens(tokens);
+  return isBuiltin ? 'no AI' : notReportedNode('not reported');
 }
 
 function getToken() {
@@ -197,7 +222,8 @@ function downloadText(filename, content, mimeType) {
 }
 
 function showStateBox(title, body, actionEl = null) {
-  mainEl.replaceChildren(
+  setChildren(
+    mainEl,
     h(
       'div',
       { className: 'empty-box' },
@@ -234,16 +260,12 @@ function openConfirm(title, message, okLabel, onConfirm) {
 
 function applyTheme(mode) {
   const root = document.documentElement;
-  if (mode === 'light' || mode === 'dark') {
-    root.setAttribute('data-theme', mode);
-  } else {
-    root.removeAttribute('data-theme');
-  }
+  const dark =
+    mode === 'dark' ||
+    (mode === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  root.setAttribute('data-theme', dark ? 'dark' : 'light');
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    const dark =
-      mode === 'dark' ||
-      (mode === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
     meta.setAttribute('content', dark ? '#0c0c0e' : '#f7f7f8');
   }
 }
@@ -257,6 +279,18 @@ function initTheme() {
   }
   themeSelect.value = saved;
   applyTheme(saved);
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (mq.addEventListener) {
+      mq.addEventListener('change', () => {
+        if (themeSelect.value === 'auto') applyTheme('auto');
+      });
+    }
+  }
+  const pickerKbd = document.getElementById('picker-kbd');
+  if (pickerKbd) {
+    pickerKbd.textContent = shortcutHint(navigator.platform, navigator.userAgent);
+  }
   themeSelect.addEventListener('change', () => {
     const val = themeSelect.value;
     try {
@@ -272,7 +306,7 @@ function initTheme() {
 
 async function openRunPicker() {
   pickerSearchInput.value = '';
-  pickerListEl.replaceChildren(h('li', { className: 'muted', textContent: 'Loading runs…' }));
+  setChildren(pickerListEl, h('li', { className: 'muted', textContent: 'Loading runs…' }));
   pickerDialog.showModal();
   pickerSearchInput.focus();
 
@@ -280,7 +314,7 @@ async function openRunPicker() {
   try {
     runs = await apiGet('/api/runs');
   } catch (err) {
-    pickerListEl.replaceChildren(h('li', { className: 'error-inline', textContent: err.message }));
+    setChildren(pickerListEl, h('li', { className: 'error-inline', textContent: err.message }));
     return;
   }
 
@@ -292,10 +326,11 @@ async function openRunPicker() {
       return hay.includes(needle);
     });
     if (!filtered.length) {
-      pickerListEl.replaceChildren(h('li', { className: 'muted', textContent: 'No matching runs.' }));
+      setChildren(pickerListEl, h('li', { className: 'muted', textContent: 'No matching runs.' }));
       return;
     }
-    pickerListEl.replaceChildren(
+    setChildren(
+      pickerListEl,
       ...filtered.map((r) =>
         h(
           'li',
@@ -420,7 +455,8 @@ async function renderRunsList() {
     );
 
     if (!runs.length) {
-      mainEl.replaceChildren(
+      setChildren(
+        mainEl,
         head,
         h(
           'div',
@@ -467,6 +503,24 @@ async function renderRunsList() {
           .map((a) => `${a.name || a.id}${a.model ? ` (${a.model})` : ''}`)
           .join(', ');
         const durMs = r.finishedAt && r.startedAt ? Date.parse(r.finishedAt) - Date.parse(r.startedAt) : null;
+        const isPartial =
+          r.status !== 'running' &&
+          ((r.total > 0 && (r.attempts || 0) < r.total) || (r.status === 'stopped' && r.total > 0));
+        const allBuiltin =
+          Array.isArray(r.agents) &&
+          r.agents.length > 0 &&
+          r.agents.every((a) => a.builtin || a.id === 'oracle' || a.id === 'noop');
+        const solvedCell =
+          r.status === 'running'
+            ? `${r.finished || 0}/${r.total || r.attempts || 0} done`
+            : isPartial
+              ? h(
+                  'span',
+                  {},
+                  `${r.passed || 0}/${r.attempts || 0} of ${r.total} planned `,
+                  h('span', { className: 'pill warn' }, 'partial')
+                )
+              : `${r.passed || 0}/${r.attempts || 0} (${fmtPct(solveRate)})`;
         return h(
           'tr',
           {},
@@ -497,18 +551,18 @@ async function renderRunsList() {
           h(
             'td',
             { className: 'tabular' },
-            r.status === 'running'
-              ? `${r.finished || 0}/${r.total || r.attempts || 0} done`
-              : `${r.passed || 0}/${r.attempts || 0} (${fmtPct(solveRate)})`
+            solvedCell,
+            r.errors > 0 ? h('span', { className: 'pill bad' }, ` ${r.errors} err`) : null
           ),
-          h('td', { className: 'tabular' }, typeof r.costUsd === 'number' ? fmtCost(r.costUsd) : 'not reported'),
+          h('td', { className: 'tabular' }, costNode(r.costUsd, allBuiltin)),
           h('td', { className: 'tabular' }, fmtDate(r.startedAt)),
           h('td', { className: 'tabular' }, fmtDuration(durMs))
         );
       })
     );
 
-    mainEl.replaceChildren(
+    setChildren(
+      mainEl,
       head,
       h(
         'div',
@@ -522,7 +576,7 @@ async function renderRunsList() {
             h(
               'tr',
               {},
-              h('th', { scope: 'col' }, 'Cmp'),
+              h('th', { scope: 'col' }, 'Select'),
               thSort('Run', 'name'),
               thSort('Status', 'status'),
               h('th', { scope: 'col' }, 'Agents'),
@@ -573,7 +627,7 @@ async function renderNewRun() {
     return;
   }
 
-  const selectedAgents = new Set(agents.filter((a) => !a.builtin && a.installed !== false).map((a) => a.id));
+  const selectedAgents = new Set();
   const models = {};
   const efforts = {};
   let suiteFilter = 'quick';
@@ -598,8 +652,12 @@ async function renderNewRun() {
     const realSelected = agents.some((a) => !a.builtin && selectedAgents.has(a.id));
     const totalAttempts = selectedAgents.size * selectedScenarios.size * (Number(repeat) || 1);
 
-    const agentRows = agents.map((ag) => {
-      const checked = selectedAgents.has(ag.id);
+    const installedAgents = agents.filter((a) => !a.builtin && a.installed === true);
+    const notInstalledAgents = agents.filter((a) => !a.builtin && !a.installed);
+    const builtinAgents = agents.filter((a) => a.builtin);
+
+    const renderAgentRow = (ag, { allowSelect = true } = {}) => {
+      const checked = allowSelect && selectedAgents.has(ag.id);
       const cbId = `ag-cb-${ag.id}`;
       const modelId = `ag-model-${ag.id}`;
       const effortId = `ag-effort-${ag.id}`;
@@ -610,6 +668,7 @@ async function renderNewRun() {
           id: cbId,
           type: 'checkbox',
           checked,
+          disabled: !allowSelect,
           onChange: (e) => {
             if (e.target.checked) selectedAgents.add(ag.id);
             else selectedAgents.delete(ag.id);
@@ -624,9 +683,10 @@ async function renderNewRun() {
             { for: cbId },
             h('strong', { textContent: ag.name || ag.id }),
             ag.version ? h('span', { className: 'muted mono', textContent: ` ${ag.version}` }) : null,
-            ag.builtin ? h('span', { className: 'pill', textContent: ' built-in' }) : null
+            ag.builtin ? h('span', { className: 'pill', textContent: ' no AI' }) : null,
+            !allowSelect ? h('span', { className: 'muted', textContent: ' · not installed' }) : null
           ),
-          !ag.builtin
+          allowSelect && !ag.builtin
             ? h(
                 'div',
                 { className: 'agent-config' },
@@ -664,7 +724,29 @@ async function renderNewRun() {
             : null
         )
       );
-    });
+    };
+
+    const installedSection = installedAgents.length
+      ? h('div', { className: 'agent-group-installed' }, ...installedAgents.map((ag) => renderAgentRow(ag)))
+      : h('p', { className: 'muted', textContent: 'No AI agent CLIs detected on PATH.' });
+
+    const notInstalledSection = notInstalledAgents.length
+      ? h(
+          'details',
+          { className: 'not-installed-details' },
+          h('summary', { textContent: `Not installed (${notInstalledAgents.length})` }),
+          ...notInstalledAgents.map((ag) => renderAgentRow(ag, { allowSelect: false }))
+        )
+      : null;
+
+    const builtinSection = builtinAgents.length
+      ? h(
+          'div',
+          { className: 'agent-group agent-group-builtin' },
+          h('h3', { textContent: 'Built-in (no AI)' }),
+          ...builtinAgents.map((ag) => renderAgentRow(ag))
+        )
+      : null;
 
     const suites = ['all', ...new Set(scenarios.flatMap((s) => s.suites || []))];
     const suiteBtns = suites.map((su) =>
@@ -779,7 +861,7 @@ async function renderNewRun() {
           { className: 'panel' },
           h('h2', { textContent: '1. Agents' }),
           agents.length
-            ? agentRows
+            ? [installedSection, notInstalledSection, builtinSection]
             : h('p', { className: 'muted', textContent: 'No agents detected on PATH.' })
         ),
         h(
@@ -836,12 +918,12 @@ async function renderNewRun() {
                 timeoutSec = e.target.value;
               },
             })
-          ),
-          h(
-            'span',
-            { id: 'new-total-attempts', className: 'tabular' },
-            `${selectedAgents.size} agents × ${selectedScenarios.size} tasks × ${Number(repeat) || 1} repeats = ${totalAttempts} total attempts`
           )
+        ),
+        h(
+          'p',
+          { id: 'new-total-attempts', className: 'tabular muted' },
+          `${selectedAgents.size} agents × ${selectedScenarios.size} tasks × ${Number(repeat) || 1} repeats = ${totalAttempts} total attempts`
         ),
         realSelected
           ? h(
@@ -872,7 +954,7 @@ async function renderNewRun() {
       )
     );
 
-    mainEl.replaceChildren(form);
+    setChildren(mainEl, form);
   };
 
   draw();
@@ -884,16 +966,18 @@ function renderDialogBody(ctx) {
   const { runId, runModel, cell, repIndex, activeTab } = ctx;
   const attempt = cell.attempts[repIndex];
   const sc = ctx.scenario;
+  const isBuiltin = cell.agentId === 'oracle' || cell.agentId === 'noop' || !!cell.builtin;
 
   cellDialogTitle.textContent = `${sc.title || sc.id} · ${cell.agentName}`;
-  cellDialogSub.textContent = `${cell.model || 'not reported'}${cell.effort ? ` · ${cell.effort}` : ''} · Repeat ${attempt ? attempt.rep : 1}`;
+  cellDialogSub.textContent = `${cell.model || (isBuiltin ? 'no AI' : 'not reported')}${cell.effort ? ` · ${cell.effort}` : ''} · Repeat ${attempt ? attempt.rep : 1}`;
   repLabel.textContent = `${repIndex + 1} / ${Math.max(1, cell.attempts.length)}`;
   repPrevBtn.disabled = repIndex <= 0;
   repNextBtn.disabled = repIndex >= cell.attempts.length - 1;
 
   const tabs = ['tests', 'diff', 'log', 'picture', 'details'];
   const tabLabels = { tests: 'Tests', diff: 'Diff', log: 'Log', picture: 'Picture', details: 'Details' };
-  cellDialogTabs.replaceChildren(
+  setChildren(
+    cellDialogTabs,
     ...tabs.map((t) =>
       h(
         'button',
@@ -925,19 +1009,21 @@ function renderDialogBody(ctx) {
   noteStatus.textContent = '';
 
   if (!attempt) {
-    cellDialogBody.replaceChildren(h('p', { className: 'muted', textContent: 'No attempt data available.' }));
+    setChildren(cellDialogBody, h('p', { className: 'muted', textContent: 'No attempt data available.' }));
     return;
   }
 
   if (activeTab === 'tests') {
     if (attempt.state !== 'done') {
-      cellDialogBody.replaceChildren(
+      setChildren(
+        cellDialogBody,
         h('p', { className: 'muted', textContent: attempt.state === 'running' ? 'Attempt is currently running…' : 'Waiting in queue…' })
       );
       return;
     }
     const failures = attempt.tests?.failures || [];
-    cellDialogBody.replaceChildren(
+    setChildren(
+      cellDialogBody,
       h(
         'div',
         { className: 'toolbar-row' },
@@ -955,19 +1041,20 @@ function renderDialogBody(ctx) {
 
   if (activeTab === 'diff') {
     if (!attempt.files?.diff) {
-      cellDialogBody.replaceChildren(h('p', { className: 'muted', textContent: 'No diff recorded for this attempt.' }));
+      setChildren(cellDialogBody, h('p', { className: 'muted', textContent: 'No diff recorded for this attempt.' }));
       return;
     }
-    cellDialogBody.replaceChildren(h('p', { className: 'muted', textContent: 'Loading diff…' }));
+    setChildren(cellDialogBody, h('p', { className: 'muted', textContent: 'Loading diff…' }));
     apiText(runFileUrl(runId, attempt.files.diff))
       .then((txt) => {
         if (!cellDialog.open || ctx.activeTab !== 'diff') return;
         const lines = parseDiffLines(txt);
         if (!lines.length) {
-          cellDialogBody.replaceChildren(h('p', { className: 'muted', textContent: 'No code changes.' }));
+          setChildren(cellDialogBody, h('p', { className: 'muted', textContent: 'No code changes.' }));
           return;
         }
-        cellDialogBody.replaceChildren(
+        setChildren(
+          cellDialogBody,
           h(
             'div',
             { className: 'diff-box' },
@@ -977,7 +1064,7 @@ function renderDialogBody(ctx) {
       })
       .catch((err) => {
         if (cellDialog.open && ctx.activeTab === 'diff') {
-          cellDialogBody.replaceChildren(h('p', { className: 'error-inline', textContent: err.message }));
+          setChildren(cellDialogBody, h('p', { className: 'error-inline', textContent: err.message }));
         }
       });
     return;
@@ -987,24 +1074,25 @@ function renderDialogBody(ctx) {
     const k = attemptKey(attempt.agent, attempt.scenario, attempt.rep);
     const liveLines = runModel.logs instanceof Map ? runModel.logs.get(k) : null;
     if (liveLines && liveLines.length && (attempt.state !== 'done' || !attempt.files?.log)) {
-      cellDialogBody.replaceChildren(h('pre', { id: 'dialog-live-log', className: 'log-pre', textContent: liveLines.join('\n') }));
+      setChildren(cellDialogBody, h('pre', { id: 'dialog-live-log', className: 'log-pre', textContent: liveLines.join('\n') }));
       return;
     }
     if (!attempt.files?.log) {
-      cellDialogBody.replaceChildren(
+      setChildren(
+        cellDialogBody,
         h('pre', { id: 'dialog-live-log', className: 'log-pre', textContent: attempt.state === 'running' ? 'Waiting for output…' : 'No log captured.' })
       );
       return;
     }
-    cellDialogBody.replaceChildren(h('p', { className: 'muted', textContent: 'Loading log…' }));
+    setChildren(cellDialogBody, h('p', { className: 'muted', textContent: 'Loading log…' }));
     apiText(runFileUrl(runId, attempt.files.log))
       .then((txt) => {
         if (!cellDialog.open || ctx.activeTab !== 'log') return;
-        cellDialogBody.replaceChildren(h('pre', { className: 'log-pre', textContent: txt || 'Empty log.' }));
+        setChildren(cellDialogBody, h('pre', { className: 'log-pre', textContent: txt || 'Empty log.' }));
       })
       .catch((err) => {
         if (cellDialog.open && ctx.activeTab === 'log') {
-          cellDialogBody.replaceChildren(h('p', { className: 'error-inline', textContent: err.message }));
+          setChildren(cellDialogBody, h('p', { className: 'error-inline', textContent: err.message }));
         }
       });
     return;
@@ -1039,7 +1127,7 @@ function renderDialogBody(ctx) {
           })
         : h('p', { className: 'muted', textContent: attempt.renderError || 'No picture produced.' })
     );
-    cellDialogBody.replaceChildren(h('div', { className: 'pic-compare' }, refCard, agentCard));
+    setChildren(cellDialogBody, h('div', { className: 'pic-compare' }, refCard, agentCard));
     return;
   }
 
@@ -1053,7 +1141,7 @@ function renderDialogBody(ctx) {
     h('dt', { textContent: 'Category' }),
     h('dd', { textContent: CATEGORY_LABELS[attempt.category] || attempt.category || '—' }),
     h('dt', { textContent: 'Model' }),
-    h('dd', { className: 'mono', textContent: attempt.model || cell.model || 'not reported' }),
+    h('dd', { className: 'mono', textContent: attempt.model || cell.model || (isBuiltin ? 'no AI' : 'not reported') }),
     h('dt', { textContent: 'Effort' }),
     h('dd', { textContent: attempt.effort || cell.effort || '—' }),
     h('dt', { textContent: 'Duration' }),
@@ -1066,10 +1154,12 @@ function renderDialogBody(ctx) {
       { className: 'tabular' },
       attempt.inputTokens != null || attempt.outputTokens != null
         ? `${fmtTokens(attempt.inputTokens)} in / ${fmtTokens(attempt.outputTokens)} out`
-        : 'not reported'
+        : isBuiltin
+          ? 'no AI'
+          : notReportedNode('not reported')
     ),
     h('dt', { textContent: 'Cost' }),
-    h('dd', { className: 'tabular', textContent: fmtCost(attempt.costUsd) }),
+    h('dd', { className: 'tabular' }, costNode(attempt.costUsd, isBuiltin)),
     h('dt', { textContent: 'Changed files' }),
     h(
       'dd',
@@ -1090,7 +1180,7 @@ function renderDialogBody(ctx) {
       h('p', { className: 'warning-box' }, `Web lookup detected: ${(attempt.webLookup.evidence || []).join(', ')}`)
     );
   }
-  cellDialogBody.replaceChildren(detailsList, ...warnings);
+  setChildren(cellDialogBody, detailsList, ...warnings);
 }
 
 function openCellDialog(ctx) {
@@ -1179,6 +1269,7 @@ noteForm.addEventListener('submit', async (e) => {
 // ---------- Route 3: #/runs/:id (Promptfoo-style Live + Finished Matrix) ----------
 
 async function renderRunDetail(runId, params) {
+  document.title = `${runId} — Faultline Bench`;
   showStateBox('Loading run…', `Fetching data for ${runId}.`);
 
   let apiRun, allRuns;
@@ -1198,14 +1289,26 @@ async function renderRunDetail(runId, params) {
 
   let runModel = hydrateRun(runId, apiRun);
   let state = parseRunParams(params);
+  let chartsTouched = !!(params && typeof params.has === 'function' && params.has('charts'));
+  if (!chartsTouched && runModel.status !== 'running') {
+    state.charts = true;
+  }
   let cmpRunModel = null;
   let renaming = false;
   let es = null;
   let liveTimer = null;
   let sseDisconnected = false;
 
+  const updateTitle = () => {
+    document.title = `${runModel.name || runModel.id} — Faultline Bench`;
+  };
+  updateTitle();
+
   const syncHash = () => {
-    const nextHash = buildRunHash(runId, state);
+    let nextHash = buildRunHash(runId, state);
+    if (chartsTouched && !state.charts) {
+      nextHash += (nextHash.includes('?') ? '&' : '?') + 'charts=0';
+    }
     if (window.location.hash !== nextHash) {
       history.replaceState(null, '', nextHash);
     }
@@ -1248,6 +1351,7 @@ async function renderRunDetail(runId, params) {
               try {
                 await apiPost(`/api/runs/${encodeURIComponent(runId)}/name`, { name: nextName });
                 runModel.name = nextName;
+                updateTitle();
                 renaming = false;
                 announce('Run renamed');
                 draw();
@@ -1359,20 +1463,31 @@ async function renderRunDetail(runId, params) {
 
     const runHead = h('div', { className: 'run-header' }, titleNode, actions);
 
-    // Live progress strip
+    // Live / Partial progress strip
+    const isPartialRun =
+      runModel.status !== 'running' &&
+      runModel.total > 0 &&
+      ((runModel.finished || 0) < runModel.total || runModel.status === 'stopped');
+    const passedTotal = matrix.columns.reduce((s, c) => s + c.passed, 0);
+    const doneTotal = matrix.columns.reduce((s, c) => s + c.total, 0);
     const progressStrip =
-      runModel.status === 'running' || sseDisconnected || runModel.error
+      runModel.status === 'running' || isPartialRun || sseDisconnected || runModel.error
         ? h(
             'div',
             { className: 'progress-strip' },
             runModel.status === 'running'
               ? h('progress', { max: Math.max(1, runModel.total || 1), value: runModel.finished || 0 })
               : null,
-            h(
-              'span',
-              { className: 'tabular' },
-              `${runModel.finished || 0} / ${runModel.total || 0} attempts completed`
-            ),
+            isPartialRun
+              ? [
+                  h('span', { className: 'tabular' }, `${passedTotal}/${doneTotal} of ${runModel.total} planned`),
+                  h('span', { className: 'pill warn' }, 'partial'),
+                ]
+              : h(
+                  'span',
+                  { className: 'tabular' },
+                  `${runModel.finished || 0} / ${runModel.total || 0} attempts completed`
+                ),
             sseDisconnected
               ? h('span', { className: 'error-inline' }, 'Live stream disconnected — reconnecting…')
               : null,
@@ -1392,7 +1507,20 @@ async function renderRunDetail(runId, params) {
 
     const colMenu = h(
       'details',
-      { className: 'col-menu' },
+      {
+        className: 'col-menu',
+        onToggle: (e) => {
+          const det = e.target;
+          if (!det.open) return;
+          const panel = det.querySelector('.col-menu-panel');
+          if (!panel || typeof panel.getBoundingClientRect !== 'function') return;
+          det.className = 'col-menu';
+          const rect = panel.getBoundingClientRect();
+          if (rect.right > (window.innerWidth || 1280) - 8) {
+            det.className = 'col-menu align-right';
+          }
+        },
+      },
       h('summary', { className: 'btn btn-sm' }, `Columns (${visibleCols.length}/${matrix.columns.length})`),
       h(
         'div',
@@ -1647,12 +1775,27 @@ async function renderRunDetail(runId, params) {
             className: 'btn btn-sm',
             'aria-pressed': state.charts ? 'true' : 'false',
             onClick: () => {
+              chartsTouched = true;
               state.charts = !state.charts;
               syncHash();
               draw();
             },
           },
           'Charts'
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-sm',
+            'aria-pressed': state.pictures ? 'true' : 'false',
+            onClick: () => {
+              state.pictures = !state.pictures;
+              syncHash();
+              draw();
+            },
+          },
+          'Pictures'
         ),
         h(
           'button',
@@ -1738,7 +1881,7 @@ async function renderRunDetail(runId, params) {
                 },
                 `${col.agentName}${arrow}`
               ),
-          col.builtin ? h('span', { className: 'pill' }, 'built-in') : null
+          col.builtin ? h('span', { className: 'pill' }, 'no AI') : null
         ),
         h(
           'div',
@@ -1749,10 +1892,16 @@ async function renderRunDetail(runId, params) {
         h(
           'div',
           { className: 'col-head-stats tabular' },
-          h('span', { textContent: `${fmtPct(col.passRate)} (${col.passed}/${col.total})` }),
+          (runModel.status === 'stopped' || (col.planned > col.total && runModel.status !== 'running')) && col.planned > 0
+            ? h('span', {}, `${col.passed}/${col.total} of ${col.planned} planned `, h('span', { className: 'pill warn' }, 'partial'))
+            : h('span', { textContent: `${fmtPct(col.passRate)} (${col.passed}/${col.total})` }),
           h('span', { textContent: fmtDuration(col.avgDurationMs) }),
-          col.hasTokens ? h('span', { textContent: `${fmtTokens(col.totalTokens)} tok` }) : null,
-          h('span', { textContent: col.hasCost ? fmtCost(col.totalCost) : 'cost: not reported' })
+          col.hasTokens
+            ? h('span', { textContent: `${fmtTokens(col.totalTokens)} tok` })
+            : col.builtin
+              ? null
+              : h('span', {}, notReportedNode('tokens not reported')),
+          h('span', {}, costNode(col.totalCost, col.builtin))
         )
       );
     };
@@ -1814,6 +1963,7 @@ async function renderRunDetail(runId, params) {
       if (!cell || !cell.attempts.length) {
         return h('span', { className: 'muted', textContent: '—' });
       }
+      const isBuiltin = !!cell.builtin || cell.agentId === 'oracle' || cell.agentId === 'noop';
       const cls = `cell-btn${cell.matched === false ? ' cell-dim' : ''}`;
       let scoreText = 'waiting';
       let scoreCls = 'cell-score muted';
@@ -1881,8 +2031,16 @@ async function renderRunDetail(runId, params) {
               { className: 'cell-metrics tabular' },
               h('span', { textContent: `${cell.testsPassed}/${cell.testsTotal} tests` }),
               h('span', { textContent: fmtDuration(cell.avgDurationMs) }),
-              cell.totalTokens != null ? h('span', { textContent: `${fmtTokens(cell.totalTokens)} tok` }) : null,
-              cell.totalCost != null ? h('span', { textContent: fmtCost(cell.totalCost) }) : null
+              cell.totalTokens != null
+                ? h('span', { textContent: `${fmtTokens(cell.totalTokens)} tok` })
+                : !isBuiltin
+                  ? h('span', {}, notReportedNode('tokens not reported'))
+                  : null,
+              cell.totalCost != null
+                ? h('span', { textContent: fmtCost(cell.totalCost) })
+                : !isBuiltin
+                  ? h('span', {}, notReportedNode('not reported'))
+                  : null
             )
           : null,
         cell.failedTests.length
@@ -1897,8 +2055,8 @@ async function renderRunDetail(runId, params) {
               className: 'cell-thumb',
               src: runFileUrl(runId, cell.renderPath),
               alt: `${cell.agentName} render for ${sc.title || sc.id}`,
-              width: 96,
-              height: 64,
+              width: 200,
+              height: 150,
               loading: 'lazy',
             })
           : null
@@ -1937,6 +2095,94 @@ async function renderRunDetail(runId, params) {
       return h('tr', {}, ...tds);
     });
 
+    const visualRows = state.pictures
+      ? sortedRows.filter((row) => {
+          const refPath = (matrix.references || {})[row.scenario.id];
+          return refPath || visibleCols.some((c) => row.cells[c.key]?.renderPath || row.cells[c.key]?.renderError) || row.scenario.render;
+        })
+      : [];
+
+    const picturesGallery = state.pictures
+      ? h(
+          'section',
+          { className: 'pic-gallery', 'aria-label': 'Pictures gallery' },
+          visualRows.length
+            ? visualRows.map((row) => {
+                const sc = row.scenario;
+                const refPath = (matrix.references || {})[sc.id] || null;
+                const refCard = h(
+                  'figure',
+                  { className: 'pic-frame pic-frame-ref' },
+                  h('figcaption', { textContent: 'Reference (expected)' }),
+                  refPath
+                    ? h('img', {
+                        src: runFileUrl(runId, refPath),
+                        alt: `Reference render for ${sc.title || sc.id}`,
+                        width: 320,
+                        height: 240,
+                        loading: 'lazy',
+                      })
+                    : h('p', { className: 'muted', textContent: 'No reference picture for this task.' })
+                );
+                const agentCards = visibleCols.map((col) => {
+                  const cell = row.cells[col.key];
+                  const pillStatus = !cell || !cell.attemptCount
+                    ? (cell?.state || 'empty')
+                    : cell.passedCount === cell.attemptCount
+                      ? 'passed'
+                      : 'failed';
+                  return h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'pic-card-btn',
+                      onClick: () => {
+                        if (!cell || !cell.attempts.length) return;
+                        openCellDialog({
+                          runId,
+                          runModel,
+                          scenario: sc,
+                          cell,
+                          repIndex: 0,
+                          activeTab: 'picture',
+                          onNoteSaved: draw,
+                        });
+                      },
+                    },
+                    h(
+                      'div',
+                      { className: 'pic-card-head' },
+                      h('strong', { textContent: col.agentName }),
+                      h('span', { className: 'muted mono', textContent: col.modelLabel }),
+                      statusPill(pillStatus)
+                    ),
+                    cell && cell.renderPath
+                      ? h('img', {
+                          src: runFileUrl(runId, cell.renderPath),
+                          alt: `${col.agentName} render for ${sc.title || sc.id}`,
+                          width: 320,
+                          height: 240,
+                          loading: 'lazy',
+                        })
+                      : h('p', { className: 'muted', textContent: cell?.renderError || 'No picture produced.' })
+                  );
+                });
+                return h(
+                  'article',
+                  { className: 'pic-gallery-task' },
+                  h(
+                    'div',
+                    { className: 'pic-gallery-head' },
+                    h('h3', { textContent: sc.title || sc.id }),
+                    h('span', { className: 'muted', textContent: [sc.category, sc.difficulty].filter(Boolean).join(' · ') })
+                  ),
+                  h('div', { className: 'pic-gallery-grid' }, refCard, ...agentCards)
+                );
+              })
+            : h('div', { className: 'empty-box' }, h('p', { className: 'muted', textContent: 'No visual tasks in this run.' }))
+        )
+      : null;
+
     const matrixSection = sortedRows.length
       ? h(
           'div',
@@ -1954,7 +2200,7 @@ async function renderRunDetail(runId, params) {
           h('p', { className: 'muted', textContent: matrix.rows.length ? 'No tasks match the active filters.' : 'No tasks in this run.' })
         );
 
-    mainEl.replaceChildren(runHead, progressStrip, toolbar, chartsStrip, matrixSection);
+    setChildren(mainEl, runHead, progressStrip, toolbar, chartsStrip, picturesGallery, matrixSection);
   };
 
   draw();
@@ -2002,6 +2248,8 @@ async function renderRunDetail(runId, params) {
         try {
           const finalApi = await apiGet(`/api/runs/${encodeURIComponent(runId)}`);
           runModel = hydrateRun(runId, finalApi);
+          updateTitle();
+          if (!chartsTouched && runModel.status !== 'running') state.charts = true;
         } catch {
           /* keep reduced state */
         }
@@ -2043,10 +2291,7 @@ async function renderComparePage(initialIds) {
     return;
   }
 
-  let selectedIds = initialIds.filter((id) => allRuns.some((r) => r.id === id));
-  if (!selectedIds.length && allRuns.length >= 2) {
-    selectedIds = [allRuns[0].id, allRuns[1].id];
-  }
+  let selectedIds = selectCompareIds(initialIds, allRuns);
 
   const runCache = new Map();
 
@@ -2083,7 +2328,8 @@ async function renderComparePage(initialIds) {
                 draw();
               },
             }),
-            `${r.name || r.id} (${r.status})`
+            `${r.name || r.id} (${r.status})`,
+            selectedIds[0] === r.id ? h('span', { className: 'pill accent' }, 'baseline') : null
           )
         )
       )
@@ -2097,7 +2343,8 @@ async function renderComparePage(initialIds) {
     );
 
     if (loaded.length < 2) {
-      mainEl.replaceChildren(
+      setChildren(
+        mainEl,
         head,
         pickerRow,
         h('div', { className: 'empty-box' }, h('p', { className: 'muted', textContent: 'Choose at least 2 runs to compare.' }))
@@ -2117,24 +2364,29 @@ async function renderComparePage(initialIds) {
       }
     }
 
-    const colHeaders = [h('th', { scope: 'col' }, 'Task')];
-    for (const m of matrices) {
+    const colHeaders = [h('th', { scope: 'col', className: 'task-col' }, 'Task')];
+    matrices.forEach((m, mIdx) => {
       for (const col of m.matrix.columns) {
         colHeaders.push(
           h(
             'th',
             { scope: 'col' },
-            h('div', { textContent: `${col.agentName} · ${m.run.name || m.run.id}` }),
+            h(
+              'div',
+              {},
+              `${col.agentName} · ${m.run.name || m.run.id}`,
+              mIdx === 0 ? h('span', { className: 'pill accent' }, ' baseline') : null
+            ),
             h('div', { className: 'muted mono', textContent: `${col.modelLabel} · ${fmtPct(col.passRate)}` })
           )
         );
       }
-    }
+    });
 
     const cmpMaps = matrices.slice(1).map((m) => compareColumns(m.matrix, base.matrix));
 
     const rows = uniqueScenarios.map((sc) => {
-      const cells = [h('th', { scope: 'row' }, sc.title || sc.id)];
+      const cells = [h('th', { scope: 'row', className: 'task-col' }, sc.title || sc.id)];
       matrices.forEach((m, mIdx) => {
         const row = m.matrix.rows.find((r) => r.scenario.id === sc.id);
         for (const col of m.matrix.columns) {
@@ -2160,13 +2412,14 @@ async function renderComparePage(initialIds) {
       return h('tr', {}, ...cells);
     });
 
-    mainEl.replaceChildren(
+    setChildren(
+      mainEl,
       head,
       pickerRow,
       h(
         'div',
         { className: 'table-scroll' },
-        h('table', { className: 'data-table' }, h('thead', {}, h('tr', {}, ...colHeaders)), h('tbody', {}, ...rows))
+        h('table', { className: 'data-table compare-table' }, h('thead', {}, h('tr', {}, ...colHeaders)), h('tbody', {}, ...rows))
       )
     );
   };
@@ -2216,7 +2469,8 @@ async function renderLeaderboard() {
     );
 
     if (!sorted.length) {
-      mainEl.replaceChildren(
+      setChildren(
+        mainEl,
         head,
         h(
           'div',
@@ -2257,19 +2511,41 @@ async function renderLeaderboard() {
     const tbody = h(
       'tbody',
       {},
-      ...sorted.map((e, idx) =>
-        h(
+      ...sorted.map((e) => {
+        const runIds = e.runIds || [];
+        const primaryHref =
+          runIds.length === 1
+            ? `#/runs/${encodeURIComponent(runIds[0])}`
+            : runIds.length > 1
+              ? `#/compare?ids=${runIds.map(encodeURIComponent).join(',')}`
+              : '#/runs';
+        const runLinks = runIds.map((rid, i) => [
+          i > 0 ? ', ' : null,
+          h('a', { href: `#/runs/${encodeURIComponent(rid)}`, className: 'muted mono' }, rid),
+        ]);
+        return h(
           'tr',
           {},
-          h('td', { className: 'tabular' }, String(idx + 1)),
-          h('td', {}, h('strong', { textContent: e.agentName })),
+          h('td', { className: 'tabular' }, e.rank != null ? String(e.rank) : '—'),
+          h(
+            'td',
+            {},
+            h('a', { href: primaryHref }, h('strong', { textContent: e.agentName })),
+            runIds.length
+              ? h('div', { className: 'muted' }, runIds.length === 1 ? 'run: ' : 'runs: ', ...runLinks)
+              : null
+          ),
           h('td', { className: 'mono' }, e.modelLabel),
           h('td', {}, e.effort || '—'),
           h(
             'td',
             { className: 'tabular' },
-            h('strong', { textContent: fmtPct(e.solveRate) }),
-            e.ci ? h('span', { className: 'muted', textContent: ` (95% CI ${fmtPct(e.ci[0])}–${fmtPct(e.ci[1])})` }) : null
+            e.attempts === 0
+              ? h('span', { className: 'muted', textContent: 'no valid runs' })
+              : [
+                  h('strong', { textContent: fmtPct(e.solveRate) }),
+                  e.ci ? h('span', { className: 'muted', textContent: ` (95% CI ${fmtPct(e.ci[0])}–${fmtPct(e.ci[1])})` }) : null,
+                ]
           ),
           h(
             'td',
@@ -2277,14 +2553,24 @@ async function renderLeaderboard() {
             `${e.passed}/${e.attempts} (${e.uniqueTasks} tasks)`,
             e.lowSample ? h('span', { className: 'pill warn' }, ' low sample') : null
           ),
+          h(
+            'td',
+            { className: 'tabular' },
+            e.errors > 0 ? h('span', { className: 'pill bad' }, String(e.errors)) : '0'
+          ),
           h('td', { className: 'tabular' }, fmtDuration(e.medianDurationMs)),
-          h('td', { className: 'tabular' }, fmtTokens(e.totalTokens)),
-          h('td', { className: 'tabular' }, e.costPerSolve != null ? `${fmtCost(e.costPerSolve)}/solve` : fmtCost(e.totalCost))
-        )
-      )
+          h('td', { className: 'tabular' }, tokensNode(e.totalTokens, false)),
+          h(
+            'td',
+            { className: 'tabular' },
+            e.costPerSolve != null ? `${fmtCost(e.costPerSolve)}/solve` : costNode(e.totalCost, false)
+          )
+        );
+      })
     );
 
-    mainEl.replaceChildren(
+    setChildren(
+      mainEl,
       head,
       h(
         'div',
@@ -2304,6 +2590,7 @@ async function renderLeaderboard() {
               h('th', { scope: 'col' }, 'Effort'),
               thSort('Solve Rate', 'solveRate'),
               thSort('Sample Size', 'attempts'),
+              thSort('Errors', 'errors'),
               thSort('Median Time', 'medianDurationMs'),
               h('th', { scope: 'col' }, 'Tokens'),
               thSort('Cost', 'costPerSolve')
@@ -2312,7 +2599,7 @@ async function renderLeaderboard() {
           tbody
         )
       ),
-      h('p', { className: 'muted', textContent: 'Entries under 5 tasks × 3 repeats (15 attempts across 5 tasks) are flagged "low sample".' })
+      h('p', { className: 'muted', textContent: 'Entries under 5 tasks × 3 repeats (15 attempts across 5 tasks) are flagged "low sample" and unranked. Environment/agent errors are excluded from solve rate.' })
     );
   };
 
@@ -2336,14 +2623,18 @@ async function route() {
   }
 
   if (parsed.route === 'new') {
+    document.title = 'New Run — Faultline Bench';
     activeCleanup = await renderNewRun();
   } else if (parsed.route === 'leaderboard') {
+    document.title = 'Leaderboard — Faultline Bench';
     activeCleanup = await renderLeaderboard();
   } else if (parsed.route === 'compare') {
+    document.title = 'Compare Runs — Faultline Bench';
     activeCleanup = await renderComparePage(parsed.ids || []);
   } else if (parsed.route === 'run' && parsed.runId) {
     activeCleanup = await renderRunDetail(parsed.runId, parsed.params);
   } else {
+    document.title = 'Runs — Faultline Bench';
     activeCleanup = await renderRunsList();
   }
 }
