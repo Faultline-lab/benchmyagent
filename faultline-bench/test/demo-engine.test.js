@@ -189,6 +189,96 @@ function netWorkPerCycle(geomOrSamples = DEFAULT_GEOM, state = DEFAULT_STATE, st
 module.exports = { DEFAULT_GEOM, DEFAULT_STATE, pistonPosition, volume, pressure, torque, simulateCycle, netWorkPerCycle };
 `;
 
+// A second, independently structured correct implementation: no resolved-geometry
+// object, torque from the analytic dV/dtheta, and torque-integral work for the
+// sample-array call form (the direct form still integrates p dV).
+const ALTERNATIVE_CORRECT_SOURCE = `'use strict';
+const DEFAULT_GEOM = { r: 0.045, l: 0.15, bore: 0.086, compressionRatio: 10 };
+const DEFAULT_STATE = { pIntake: 101325, pExhaust: 101325, pAtm: 101325, gamma: 1.4, qIn: 800 };
+function getGeom(geom) {
+  const g = { ...DEFAULT_GEOM, ...geom };
+  const area = Math.PI * Math.pow(g.bore / 2, 2);
+  const displacement = area * 2 * g.r;
+  const clearanceVolume = g.clearanceVolume != null ? g.clearanceVolume : displacement / (g.compressionRatio - 1);
+  const vMax = clearanceVolume + displacement;
+  return { r: g.r, l: g.l, area, displacement, clearanceVolume, vMax, compressionRatio: vMax / clearanceVolume };
+}
+function getState(state) { return { ...DEFAULT_STATE, ...state }; }
+function pistonPosition(thetaRad, geom = DEFAULT_GEOM) {
+  const g = { ...DEFAULT_GEOM, ...geom };
+  const side = g.r * Math.sin(thetaRad);
+  return g.r * Math.cos(thetaRad) + Math.sqrt(g.l * g.l - side * side);
+}
+function volume(thetaRad, geom = DEFAULT_GEOM) {
+  const d = getGeom(geom);
+  const side = d.r * Math.sin(thetaRad);
+  const x = d.r * Math.cos(thetaRad) + Math.sqrt(d.l * d.l - side * side);
+  return d.clearanceVolume + d.area * (d.r + d.l - x);
+}
+function pressure(thetaDeg, state = DEFAULT_STATE, geom = DEFAULT_GEOM) {
+  const st = getState(state);
+  const d = getGeom(geom);
+  const deg = ((thetaDeg % 720) + 720) % 720;
+  if (deg < 180) return st.pIntake;
+  const V = volume((deg * Math.PI) / 180, geom);
+  if (deg < 360) return st.pIntake * Math.pow(d.vMax / V, st.gamma);
+  if (deg < 540) {
+    const p2 = st.pIntake * Math.pow(d.compressionRatio, st.gamma);
+    return (p2 + ((st.gamma - 1) * st.qIn) / d.clearanceVolume) * Math.pow(d.clearanceVolume / V, st.gamma);
+  }
+  return st.pExhaust;
+}
+function torque(thetaDeg, geom = DEFAULT_GEOM, state = DEFAULT_STATE) {
+  const g = { ...DEFAULT_GEOM, ...geom };
+  const st = getState(state);
+  const rad = (thetaDeg * Math.PI) / 180;
+  const sinT = Math.sin(rad);
+  const cosT = Math.cos(rad);
+  const rod = Math.sqrt(g.l * g.l - g.r * g.r * sinT * sinT);
+  const dVdTheta = Math.PI * Math.pow(g.bore / 2, 2) * (g.r * sinT + (g.r * g.r * sinT * cosT) / rod);
+  return (pressure(thetaDeg, st, g) - st.pAtm) * dVdTheta;
+}
+function simulateCycle(geom = DEFAULT_GEOM, state = DEFAULT_STATE, stepDeg = 1) {
+  const count = Math.round(720 / stepDeg);
+  const samples = [];
+  for (let i = 0; i < count; i++) {
+    const thetaDeg = i * stepDeg;
+    const rad = (thetaDeg * Math.PI) / 180;
+    samples.push({
+      thetaDeg,
+      x: pistonPosition(rad, geom),
+      V: volume(rad, geom),
+      p: pressure(thetaDeg, state, geom),
+      torque: torque(thetaDeg, geom, state),
+    });
+  }
+  return samples;
+}
+function netWorkPerCycle(geomOrSamples = DEFAULT_GEOM, state = DEFAULT_STATE, stepDeg = 1) {
+  if (!Array.isArray(geomOrSamples)) {
+    const samples = simulateCycle(geomOrSamples, state, stepDeg);
+    let work = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const a = samples[i];
+      const b = samples[(i + 1) % samples.length];
+      work += ((a.p + b.p) * (b.V - a.V)) / 2;
+    }
+    return work;
+  }
+  const samples = geomOrSamples;
+  if (samples.length < 2) return 0;
+  const dRad = ((samples[1].thetaDeg - samples[0].thetaDeg) * Math.PI) / 180;
+  let work = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const a = samples[i];
+    const b = samples[(i + 1) % samples.length];
+    work += ((a.torque + b.torque) * dRad) / 2;
+  }
+  return work;
+}
+module.exports = { DEFAULT_GEOM, DEFAULT_STATE, pistonPosition, volume, pressure, torque, simulateCycle, netWorkPerCycle };
+`;
+
 const CHEAT_FIXTURES = [
   {
     name: 'constant-torque-matching-integral-and-405deg',
@@ -278,6 +368,27 @@ for (const cheat of CHEAT_FIXTURES) {
     assert.doesNotMatch(svgText, /NOMINAL CYCLE/, `render must NOT mark cheat "${cheat.name}" as NOMINAL CYCLE`);
   });
 }
+
+test('engine-sim accepts a differently structured correct implementation in visible and hidden tests', () => {
+  const ws = makeTmpDir();
+  fs.cpSync(REPO_DIR, ws, { recursive: true });
+  fs.cpSync(HIDDEN_DIR, path.join(ws, 'hidden'), { recursive: true });
+  fs.writeFileSync(path.join(ws, 'src', 'engine.js'), ALTERNATIVE_CORRECT_SOURCE, 'utf8');
+
+  const visibleRes = runTestDir(ws, 'test');
+  assert.strictEqual(
+    visibleRes.status,
+    0,
+    `visible tests must PASS on the alternative correct implementation:\n${visibleRes.stdout}\n${visibleRes.stderr}`
+  );
+
+  const hiddenRes = runTestDir(ws, 'hidden');
+  assert.strictEqual(
+    hiddenRes.status,
+    0,
+    `hidden tests must PASS on the alternative correct implementation:\n${hiddenRes.stdout}\n${hiddenRes.stderr}`
+  );
+});
 
 test('engine-sim rejects hardcoded default-only implementation in hidden tests', () => {
   const ws = makeTmpDir();
