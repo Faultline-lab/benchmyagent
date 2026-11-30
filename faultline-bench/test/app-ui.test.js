@@ -115,6 +115,7 @@ test('lib: wilsonCI and formatting edge cases', async () => {
   assert.equal(lib.fmtCost(0.125), '$0.13');
   assert.equal(lib.fmtPct(null), '—');
   assert.equal(lib.fmtPct(0.75), '75%');
+  assert.match(lib.fmtDate('2024-01-02T03:04:00Z'), /2024/, 'dates must include the year');
 });
 
 test('lib: URL hash parsing and state round-trip', async () => {
@@ -663,7 +664,10 @@ function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
       this.childrenList = [];
       this._text = v == null ? '' : String(v);
     }
-    setAttribute(k, v) { this.attributes.set(String(k), String(v)); }
+    setAttribute(k, v) {
+      this.attributes.set(String(k), String(v));
+      if (String(k) === 'id' && typeof byId !== 'undefined') byId.set(String(v), this);
+    }
     getAttribute(k) { return this.attributes.has(String(k)) ? this.attributes.get(String(k)) : null; }
     hasAttribute(k) { return this.attributes.has(String(k)); }
     removeAttribute(k) { this.attributes.delete(String(k)); }
@@ -677,8 +681,10 @@ function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
     }
     dispatchEvent(ev) {
       ev.target = ev.target || this;
-      ev.preventDefault = ev.preventDefault || (() => {});
-      for (const fn of this.listeners.get(ev.type) || []) fn(ev);
+      ev.defaultPrevented = false;
+      if (!ev.preventDefault) ev.preventDefault = () => { ev.defaultPrevented = true; };
+      for (const fn of [...(this.listeners.get(ev.type) || [])]) fn(ev);
+      return !ev.defaultPrevented;
     }
     click() {
       if (this.tagName === 'INPUT' && this.getAttribute('type') === 'checkbox') {
@@ -688,7 +694,8 @@ function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
         this.dispatchEvent({ type: 'click', target: this });
       }
     }
-    focus() {}
+    focus() { document.activeElement = this; }
+    blur() { if (document.activeElement === this) document.activeElement = null; }
     setSelectionRange() {}
     showModal() { this.open = true; }
     close() { this.open = false; this.dispatchEvent({ type: 'close' }); }
@@ -786,8 +793,8 @@ function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
   const cellDialog = makeEl('dialog', 'cell-dialog');
   const cellDialogTitle = makeEl('h2', 'cell-dialog-title');
   const cellDialogSub = makeEl('p', 'cell-dialog-sub');
-  const cellDialogTabs = makeEl('div', 'cell-dialog-tabs');
-  const cellDialogBody = makeEl('div', 'cell-dialog-body');
+  const cellDialogTabs = makeEl('div', 'cell-dialog-tabs', { role: 'tablist' });
+  const cellDialogBody = makeEl('div', 'cell-dialog-body', { role: 'tabpanel', tabindex: '0' });
   const cellDialogClose = makeEl('button', 'cell-dialog-close');
   const repPrevBtn = makeEl('button', 'rep-prev-btn');
   const repNextBtn = makeEl('button', 'rep-next-btn');
@@ -801,19 +808,24 @@ function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
   const pickerDialog = makeEl('dialog', 'picker-dialog');
   const pickerCloseBtn = makeEl('button', 'picker-close-btn');
   const pickerSearch = makeEl('input', 'picker-search');
-  const pickerList = makeEl('ul', 'picker-list');
+  const pickerList = makeEl('ul', 'picker-list', { role: 'listbox' });
   const confirmDialog = makeEl('dialog', 'confirm-dialog');
   const confirmTitle = makeEl('h2', 'confirm-dialog-title');
   const confirmBody = makeEl('p', 'confirm-dialog-body');
   const confirmCancelBtn = makeEl('button', 'confirm-cancel-btn');
   const confirmOkBtn = makeEl('button', 'confirm-ok-btn');
+  const skipLink = makeEl('a', null, { class: 'skip-link', href: '#main' });
+  skipLink.textContent = 'Skip to main content';
 
-  body.append(topnav, pickerBtn, mainEl, liveStatus, connBanner, connBannerText, connRetryBtn, themeSelect, cellDialog, pickerDialog, confirmDialog);
+  body.append(skipLink, topnav, pickerBtn, mainEl, liveStatus, connBanner, connBannerText, connRetryBtn, themeSelect, cellDialog, pickerDialog, confirmDialog);
 
+  let activeElement = null;
   const document = {
     title: 'Faultline Bench',
     documentElement: docEl,
     body,
+    get activeElement() { return activeElement; },
+    set activeElement(v) { activeElement = v; },
     createElement(tag) { return new MockElement(tag); },
     createElementNS(_ns, tag) { return new MockElement(tag); },
     createTextNode(txt) { return new MockNode(3, String(txt)); },
@@ -846,6 +858,13 @@ function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
       if (!windowListeners.has(ev)) windowListeners.set(ev, []);
       windowListeners.get(ev).push(fn);
     },
+    dispatchEvent(ev) {
+      ev.target = ev.target || windowObj;
+      ev.defaultPrevented = false;
+      if (!ev.preventDefault) ev.preventDefault = () => { ev.defaultPrevented = true; };
+      for (const fn of [...(windowListeners.get(ev.type) || [])]) fn(ev);
+      return !ev.defaultPrevented;
+    },
   };
   const historyObj = {
     replaceState(_s, _t, url) {
@@ -853,7 +872,11 @@ function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
     },
   };
   const navigatorObj = { platform, userAgent: platform };
-  return { document, window: windowObj, history: historyObj, navigator: navigatorObj, mainEl, body, pickerKbd };
+  const setHash = (next) => {
+    windowObj.location.hash = next;
+    windowObj.dispatchEvent({ type: 'hashchange' });
+  };
+  return { document, window: windowObj, history: historyObj, navigator: navigatorObj, mainEl, body, pickerKbd, skipLink, setHash };
 }
 
 async function mountApp({ hash = '#/runs', routes = {}, platform = 'Win32' } = {}) {
@@ -879,19 +902,82 @@ async function mountApp({ hash = '#/runs', routes = {}, platform = 'Win32' } = {
   const appCode = fs.readFileSync(path.join(PUBLIC_DIR, 'app.js'), 'utf8')
     .replace(/^import\s+[\s\S]*?from\s+['"][^'"]+['"];\s*/gm, '');
 
-  const fetchMock = async (url) => {
+  const fetchCalls = [];
+  const fetchMock = async (url, options = {}) => {
     const key = String(url);
-    if (routes[key] !== undefined) {
-      const val = typeof routes[key] === 'function' ? routes[key]() : routes[key];
-      return { ok: true, status: 200, json: async () => val, text: async () => String(val) };
+    fetchCalls.push({ url: key, options });
+    if (routes[key] === undefined) {
+      return { ok: false, status: 404, json: async () => ({ error: 'not found' }), text: async () => 'not found' };
     }
-    return { ok: false, status: 404, json: async () => ({ error: 'not found' }), text: async () => 'not found' };
+    const val = typeof routes[key] === 'function' ? await routes[key](key, options) : routes[key];
+    return { ok: true, status: 200, json: async () => val, text: async () => (typeof val === 'string' ? val : String(val)) };
   };
 
+  const eventSources = [];
   class MockEventSource {
-    constructor() {}
-    close() {}
+    constructor(url) {
+      this.url = String(url);
+      this.closed = false;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      eventSources.push(this);
+    }
+    close() { this.closed = true; }
+    emit(ev, id = '') {
+      if (this.closed) return;
+      if (this.onmessage) this.onmessage({ data: JSON.stringify(ev), lastEventId: id == null ? '' : String(id) });
+    }
+    open() {
+      if (!this.closed && this.onopen) this.onopen({});
+    }
+    error() {
+      if (!this.closed && this.onerror) this.onerror({});
+    }
   }
+
+  let clockNow = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const schedule = (fn, ms, repeat) => {
+    const id = nextTimerId++;
+    const delay = Math.max(1, Number(ms) || 0);
+    timers.set(id, { fn, at: clockNow + delay, interval: repeat ? delay : null });
+    return id;
+  };
+  const clearTimer = (id) => { timers.delete(id); };
+  const clock = {
+    setTimeout: (fn, ms) => schedule(fn, ms, false),
+    setInterval: (fn, ms) => schedule(fn, ms, true),
+    clearTimeout: clearTimer,
+    clearInterval: clearTimer,
+    pending: () => timers.size,
+    now: () => clockNow,
+    advance: async (ms) => {
+      const end = clockNow + Math.max(0, Number(ms) || 0);
+      for (;;) {
+        let dueId = null;
+        let due = null;
+        for (const [id, t] of timers) {
+          if (t.at <= end && (!due || t.at < due.at)) {
+            dueId = id;
+            due = t;
+          }
+        }
+        if (!due) break;
+        clockNow = due.at;
+        if (due.interval) due.at += due.interval;
+        else timers.delete(dueId);
+        due.fn();
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      }
+      clockNow = end;
+    },
+  };
+
+  const flush = async (n = 80) => {
+    for (let i = 0; i < n; i++) await Promise.resolve();
+  };
 
   const ctx = {
     ...lib,
@@ -916,15 +1002,14 @@ async function mountApp({ hash = '#/runs', routes = {}, platform = 'Win32' } = {
     Map,
     Error,
     Promise,
-    setTimeout: (fn) => { return 0; },
-    clearTimeout: () => {},
-    setInterval: () => 0,
-    clearInterval: () => {},
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
   };
   vm.runInNewContext(appCode, ctx);
-  // Flush async route() microtasks (nested Promise.all / apiGet)
-  for (let i = 0; i < 40; i++) await Promise.resolve();
-  return { ...dom, ctx };
+  await flush();
+  return { ...dom, ctx, clock, fetchCalls, eventSources, flush };
 }
 
 function collectTextNodes(node, out = []) {
@@ -1310,8 +1395,7 @@ test('UI (6): cell thumbnails >= 200px in comfortable density and Pictures galle
   assert.equal(agentButtons.length, 2, 'Each agent in gallery must be a keyboard-focusable <button>');
 });
 
-test('UI (12), (13), (14): contrast >= 4.5:1 from CSS tokens in both themes, no body overflow-x hidden, single dark token source', () => {
-  const css = fs.readFileSync(path.join(PUBLIC_DIR, 'app.css'), 'utf8');
+test('UI (12), (13), (14) / M14: contrast >= 4.5:1 from CSS tokens in both themes, no body overflow-x hidden, single dark token source', () => {  const css = fs.readFileSync(path.join(PUBLIC_DIR, 'app.css'), 'utf8');
 
   // (13) No overflow-x: hidden on html, body
   const htmlBodyBlock = css.match(/html\s*,\s*body\s*\{([^}]*)\}/i);
@@ -1385,4 +1469,734 @@ test('UI (12), (13), (14): contrast >= 4.5:1 from CSS tokens in both themes, no 
     const navInk = parseColor(t['--accent']);
     assert.ok(contrast(navInk, navBg) >= 4.5, `${name} current nav contrast < 4.5:1`);
   }
+
+  // M14/L1: soft status pills and hover rows keep >= 4.5:1; control borders >= 3:1.
+  for (const [name, t] of [['light', light], ['dark', dark]]) {
+    for (const status of ['ok', 'bad', 'warn']) {
+      const fg = parseColor(t[`--${status}`]);
+      for (const bgName of ['--surface', '--surface-2', '--surface-hover']) {
+        const bg = parseColor(t[bgName]);
+        const soft = parseColor(t[`--${status}-soft`], bg);
+        assert.ok(contrast(fg, soft) >= 4.5, `${name} ${status} pill on ${bgName} is ${contrast(fg, soft).toFixed(2)}:1`);
+      }
+    }
+    const surface = parseColor(t['--surface']);
+    const lineStrong = parseColor(t['--line-strong']);
+    assert.ok(contrast(lineStrong, surface) >= 3, `${name} control border contrast < 3:1`);
+  }
+
+  // L6: small screens get 16px inputs and horizontally scrollable charts.
+  assert.match(css, /\.chart-scroll\s*\{[^}]*overflow-x:\s*auto/);
+  assert.match(css, /@media \(max-width: 600px\)[\s\S]*?font-size:\s*16px/);
+  assert.match(css, /@media \(max-width: 600px\)[\s\S]*?\.chart-svg\s*\{\s*min-width:\s*440px/);
+});
+
+// ---------- RC review findings (H1, M1-M16, L3, L7, L9, L10) ----------
+
+test('H1: output events append logs without cloning state or redrawing the matrix', async () => {
+  const lib = await loadLib();
+  let state = lib.createLiveRunState({ id: 'run-h1' });
+  state = lib.reduceRunEvent(state, {
+    type: 'run-start',
+    runId: 'run-h1',
+    agents: [{ id: 'a', name: 'A' }],
+    scenarios: [{ id: 's', title: 'S' }],
+    repeat: 1,
+    total: 1,
+  }, '1');
+  const attemptsRef = state.attempts;
+  const seenRef = state.seenEventIds;
+  state = lib.reduceRunEvent(state, { type: 'output', agent: 'a', scenario: 's', rep: 1, line: 'hello' }, '2');
+  assert.equal(state.attempts, attemptsRef, 'output must not clone attempts');
+  assert.equal(state.seenEventIds, seenRef, 'output must not clone seenEventIds');
+  assert.deepEqual(state.logs.get('a::s::1'), ['hello']);
+
+  const mounted = await mountApp({
+    hash: '#/runs/run-h1',
+    routes: {
+      '/api/runs': [{ id: 'run-h1', name: 'Chatty', status: 'running' }],
+      '/api/runs/run-h1': {
+        status: 'running',
+        name: 'Chatty',
+        agents: [{ id: 'a', name: 'A' }],
+        scenarios: [{ id: 's', title: 'S' }],
+        repeat: 1,
+        total: 1,
+        finished: 0,
+        events: [],
+        notes: [],
+      },
+    },
+  });
+  const es = mounted.eventSources[0];
+  assert.ok(es, 'running run must open an EventSource');
+  let redraws = 0;
+  const original = mounted.mainEl.replaceChildren.bind(mounted.mainEl);
+  mounted.mainEl.replaceChildren = (...args) => {
+    redraws++;
+    return original(...args);
+  };
+  es.emit({ type: 'output', agent: 'a', scenario: 's', rep: 1, line: 'one' }, '2');
+  es.emit({ type: 'output', agent: 'a', scenario: 's', rep: 1, line: 'two' }, '3');
+  await mounted.flush();
+  assert.equal(redraws, 0, 'output events must not call draw()');
+});
+
+test('M1: a route change during a pending fetch wins, and run-end clears the live timer', async () => {
+  let resolveDetail;
+  const detail = new Promise((resolve) => { resolveDetail = resolve; });
+  const mounted = await mountApp({
+    hash: '#/runs/run-m1',
+    routes: {
+      '/api/runs': [{ id: 'run-m1', name: 'Slow', status: 'done' }],
+      '/api/runs/run-m1': () => detail,
+    },
+  });
+  mounted.setHash('#/leaderboard');
+  await mounted.flush();
+  resolveDetail({
+    status: 'done',
+    name: 'Slow',
+    report: { runId: 'run-m1', config: { repeat: 1 }, agents: [], scenarios: [], attempts: [], references: {} },
+    notes: [],
+  });
+  await mounted.flush(300);
+  const h1 = mounted.mainEl.querySelector('h1');
+  assert.equal(h1.textContent, 'Leaderboard', 'late run-detail fetch must not overwrite the new route');
+  assert.equal(mounted.eventSources.length, 0, 'stale run route must not open an EventSource');
+
+  const running = await mountApp({
+    hash: '#/runs/run-timer',
+    routes: {
+      '/api/runs': [{ id: 'run-timer', name: 'Timer', status: 'running' }],
+      '/api/runs/run-timer': {
+        status: 'running',
+        name: 'Timer',
+        agents: [{ id: 'a', name: 'A' }],
+        scenarios: [{ id: 's', title: 'S' }],
+        repeat: 1,
+        total: 1,
+        finished: 0,
+        events: [],
+        notes: [],
+      },
+      '/api/runs/run-timer/events': '',
+    },
+  });
+  assert.ok(running.clock.pending() > 0, 'running run must start an elapsed timer');
+  const es = running.eventSources[0];
+  es.emit({ type: 'run-end', runId: 'run-timer' }, '9');
+  await running.flush(300);
+  assert.equal(running.clock.pending(), 0, 'run-end must clear the elapsed timer');
+  assert.equal(es.closed, true);
+});
+
+test('M2: hydrateRun keeps server error and finishedAt for failed runs', async () => {
+  const lib = await loadLib();
+  const run = lib.hydrateRun('run-failed', {
+    status: 'failed',
+    error: 'spawn ENOENT',
+    finishedAt: '2026-11-30T10:05:00Z',
+    events: [],
+    report: null,
+    notes: [],
+  });
+  assert.equal(run.status, 'failed');
+  assert.equal(run.error, 'spawn ENOENT');
+  assert.equal(run.finishedAt, '2026-11-30T10:05:00Z');
+});
+
+test('M3: replayed run-start keeps selected model and effort', async () => {
+  const lib = await loadLib();
+  let state = lib.createLiveRunState({
+    id: 'run-m3',
+    agents: [{ id: 'claude', name: 'Claude', model: 'sonnet', effort: 'high' }],
+    scenarios: [{ id: 's', title: 'S', category: 'bugs' }],
+    repeat: 1,
+  });
+  state = lib.reduceRunEvent(state, {
+    type: 'run-start',
+    runId: 'run-m3',
+    agents: [{ id: 'claude', name: 'Claude' }],
+    scenarios: ['s'],
+    repeat: 1,
+    total: 1,
+  }, '1');
+  assert.equal(state.agents[0].model, 'sonnet');
+  assert.equal(state.agents[0].effort, 'high');
+  assert.equal(state.scenarios[0].category, 'bugs');
+});
+
+test('M5: live attempt-end exposes nested tokens and files (log/diff/render)', async () => {
+  const lib = await loadLib();
+  let state = lib.createLiveRunState({ id: 'run-m5' });
+  state = lib.reduceRunEvent(state, {
+    type: 'run-start',
+    runId: 'run-m5',
+    agents: [{ id: 'a', name: 'A' }],
+    scenarios: [{ id: 's', title: 'S' }],
+    repeat: 1,
+    total: 1,
+  }, '1');
+  state = lib.reduceRunEvent(state, {
+    type: 'attempt-end',
+    agent: 'a',
+    scenario: 's',
+    rep: 1,
+    passed: true,
+    category: 'passed',
+    tokens: { input: 120, output: 30 },
+    files: { log: 'attempts/a.log', diff: 'attempts/a.diff', render: 'attempts/a.png' },
+    finished: 1,
+    total: 1,
+  }, '2');
+  const attempt = state.attempts.get('a::s::1');
+  assert.equal(attempt.inputTokens, 120);
+  assert.equal(attempt.outputTokens, 30);
+  assert.equal(attempt.files.log, 'attempts/a.log');
+  assert.equal(attempt.files.diff, 'attempts/a.diff');
+  assert.equal(attempt.files.render, 'attempts/a.png');
+
+  // Report-shaped attempts using the same nested tokens shape must normalize too.
+  const mounted = await mountApp({
+    hash: '#/runs/run-m5',
+    routes: {
+      '/api/runs': [{ id: 'run-m5', name: 'Tokens', status: 'done' }],
+      '/api/runs/run-m5': {
+        status: 'done',
+        name: 'Tokens',
+        report: {
+          runId: 'run-m5',
+          config: { repeat: 1 },
+          agents: [{ id: 'a', name: 'A', model: 'm' }],
+          scenarios: [{ id: 's', title: 'S' }],
+          attempts: [{
+            agent: 'a', scenario: 's', rep: 1, passed: true, category: 'passed', durationMs: 1000,
+            tokens: { input: 120, output: 30 },
+            files: { log: 'attempts/a.log', diff: 'attempts/a.diff', render: null },
+          }],
+          references: {},
+        },
+        notes: [],
+      },
+    },
+  });
+  mounted.mainEl.querySelector('.cell-btn').click();
+  mounted.document.getElementById('tab-details').click();
+  const body = mounted.document.getElementById('cell-dialog-body').textContent;
+  assert.ok(body.includes('120 in / 30 out'), `details must show nested tokens, got: ${body}`);
+});
+
+test('M6: reconnect re-reads run status and closes a stopped stream', async () => {
+  let status = 'running';
+  const mounted = await mountApp({
+    hash: '#/runs/run-m6',
+    routes: {
+      '/api/runs': [{ id: 'run-m6', name: 'Reconnect', status: 'running' }],
+      '/api/runs/run-m6': () => ({
+        status,
+        name: 'Reconnect',
+        agents: [{ id: 'a', name: 'A' }],
+        scenarios: [{ id: 's', title: 'S' }],
+        repeat: 1,
+        total: 1,
+        finished: status === 'running' ? 0 : 1,
+        events: [],
+        notes: [],
+      }),
+    },
+  });
+  const es = mounted.eventSources[0];
+  assert.ok(es);
+  status = 'stopped';
+  es.open();
+  await mounted.flush(200);
+  assert.equal(es.closed, true, 'stream must close when the run is no longer running');
+  assert.equal(mounted.clock.pending(), 0, 'elapsed timer must stop');
+  assert.ok(mounted.mainEl.textContent.includes('stopped'));
+});
+
+test('M7: unsaved note draft and rating survive tab switches', async () => {
+  const mounted = await mountApp({
+    hash: '#/runs/run-m7',
+    routes: {
+      '/api/runs': [{ id: 'run-m7', name: 'Notes', status: 'done' }],
+      '/api/runs/run-m7': {
+        status: 'done',
+        name: 'Notes',
+        report: {
+          runId: 'run-m7',
+          config: { repeat: 1 },
+          agents: [{ id: 'a', name: 'A' }],
+          scenarios: [{ id: 's', title: 'S' }],
+          attempts: [{ agent: 'a', scenario: 's', rep: 1, passed: true, category: 'passed', durationMs: 1000, tests: { passed: 1, total: 1 } }],
+          references: {},
+        },
+        notes: [],
+      },
+    },
+  });
+  mounted.mainEl.querySelector('.cell-btn').click();
+  const note = mounted.document.getElementById('note-comment');
+  note.value = 'draft comment';
+  note.dispatchEvent({ type: 'input' });
+  mounted.document.getElementById('note-up-btn').click();
+  mounted.document.getElementById('tab-diff').click();
+  mounted.document.getElementById('tab-tests').click();
+  assert.equal(note.value, 'draft comment');
+  assert.equal(mounted.document.getElementById('note-up-btn').getAttribute('aria-pressed'), 'true');
+});
+
+test('M8: Escape closes the confirm dialog exactly once; reopening sends one stop request', async () => {
+  const mounted = await mountApp({
+    hash: '#/runs/run-m8',
+    routes: {
+      '/api/runs': [{ id: 'run-m8', name: 'Stop', status: 'running' }],
+      '/api/runs/run-m8': {
+        status: 'running',
+        name: 'Stop',
+        agents: [{ id: 'a', name: 'A' }],
+        scenarios: [{ id: 's', title: 'S' }],
+        repeat: 1,
+        total: 1,
+        finished: 0,
+        events: [],
+        notes: [],
+      },
+      '/api/runs/run-m8/stop': { ok: true },
+    },
+  });
+  const stopBtn = () => mounted.mainEl.querySelectorAll('button').find((b) => b.textContent === 'Stop Run');
+  stopBtn().click();
+  const confirm = mounted.document.getElementById('confirm-dialog');
+  assert.equal(confirm.open, true);
+  confirm.close(); // Escape
+  stopBtn().click();
+  mounted.document.getElementById('confirm-ok-btn').click();
+  await mounted.flush(200);
+  const stops = mounted.fetchCalls.filter((c) => c.url.endsWith('/stop'));
+  assert.equal(stops.length, 1, 'only the visible confirm handler may fire');
+});
+
+test('M4: stopped partial cells are partial (not running) and dialog says not run', async () => {
+  const lib = await loadLib();
+  const matrix = lib.buildMatrix({
+    id: 'run-m4',
+    status: 'stopped',
+    agents: [{ id: 'a', name: 'A' }],
+    scenarios: [{ id: 's', title: 'S' }],
+    repeat: 2,
+    attempts: [
+      { agent: 'a', scenario: 's', rep: 1, state: 'done', passed: true, category: 'passed' },
+      { agent: 'a', scenario: 's', rep: 2, state: 'waiting' },
+    ],
+  });
+  const cell = matrix.rows[0].cells[matrix.columns[0].key];
+  assert.equal(cell.state, 'partial');
+  assert.equal(cell.startedAtMs, null);
+
+  const mounted = await mountApp({
+    hash: '#/runs/run-m4',
+    routes: {
+      '/api/runs': [{ id: 'run-m4', name: 'Stopped', status: 'stopped' }],
+      '/api/runs/run-m4': {
+        status: 'stopped',
+        name: 'Stopped',
+        agents: [{ id: 'a', name: 'A' }],
+        scenarios: [{ id: 's', title: 'S' }],
+        repeat: 2,
+        total: 2,
+        finished: 1,
+        events: [
+          { type: 'run-start', runId: 'run-m4', agents: [{ id: 'a', name: 'A' }], scenarios: [{ id: 's', title: 'S' }], repeat: 2, total: 2 },
+          { type: 'attempt-end', agent: 'a', scenario: 's', rep: 1, passed: true, category: 'passed', finished: 1, total: 2 },
+        ],
+        notes: [],
+      },
+    },
+  });
+  mounted.mainEl.querySelector('.cell-btn').click();
+  mounted.document.getElementById('rep-next-btn').click();
+  assert.ok(mounted.document.getElementById('cell-dialog-body').textContent.includes('Not run (run stopped).'));
+});
+
+test('M9: navigation closes open dialogs and Ctrl+K is ignored while a modal is open', async () => {
+  const mounted = await mountApp({
+    hash: '#/runs/run-m9',
+    routes: {
+      '/api/runs': [{ id: 'run-m9', name: 'Modal', status: 'done' }],
+      '/api/runs/run-m9': {
+        status: 'done',
+        name: 'Modal',
+        report: {
+          runId: 'run-m9',
+          config: { repeat: 1 },
+          agents: [{ id: 'a', name: 'A' }],
+          scenarios: [{ id: 's', title: 'S' }],
+          attempts: [{ agent: 'a', scenario: 's', rep: 1, passed: true, category: 'passed', durationMs: 1000 }],
+          references: {},
+        },
+        notes: [],
+      },
+    },
+  });
+  mounted.mainEl.querySelector('.cell-btn').click();
+  const cellDialog = mounted.document.getElementById('cell-dialog');
+  assert.equal(cellDialog.open, true);
+  mounted.window.dispatchEvent({ type: 'keydown', key: 'k', ctrlKey: true });
+  assert.equal(mounted.document.getElementById('picker-dialog').open, false, 'Ctrl+K must not stack on a cell dialog');
+  mounted.setHash('#/runs');
+  await mounted.flush(200);
+  assert.equal(cellDialog.open, false, 'route change must close the cell dialog');
+});
+
+test('M10: skip link focuses main and never changes the route hash', async () => {
+  const mounted = await mountApp({
+    hash: '#/runs',
+    routes: { '/api/runs': [{ id: 'r1', name: 'Run', status: 'done' }] },
+  });
+  mounted.document.activeElement = mounted.body;
+  const hashBefore = mounted.window.location.hash;
+  mounted.skipLink.dispatchEvent({ type: 'click' });
+  assert.equal(mounted.window.location.hash, hashBefore);
+  assert.equal(mounted.document.activeElement, mounted.mainEl);
+});
+
+test('M11: redraw keeps focus on the same control; route changes focus and announce content', async () => {
+  const mounted = await mountApp({
+    hash: '#/runs/run-m11',
+    routes: {
+      '/api/runs': [{ id: 'run-m11', name: 'Focus', status: 'done' }],
+      '/api/runs/run-m11': {
+        status: 'done',
+        name: 'Focus',
+        report: {
+          runId: 'run-m11',
+          config: { repeat: 1 },
+          agents: [{ id: 'a', name: 'A' }],
+          scenarios: [{ id: 's', title: 'S' }],
+          attempts: [{ agent: 'a', scenario: 's', rep: 1, passed: true, category: 'passed', durationMs: 1000 }],
+          references: {},
+        },
+        notes: [],
+      },
+    },
+  });
+  const failuresBtn = () => mounted.mainEl.querySelectorAll('button').find((b) => b.textContent === 'Failures');
+  failuresBtn().focus();
+  failuresBtn().click();
+  const focused = mounted.document.activeElement;
+  assert.equal(focused.getAttribute('data-focus-key'), 'mode:failures');
+  assert.equal(focused.getAttribute('aria-pressed'), 'true');
+
+  mounted.setHash('#/leaderboard');
+  await mounted.flush(300);
+  assert.equal(mounted.document.activeElement, mounted.mainEl);
+  assert.ok(mounted.document.getElementById('live-status').textContent.includes('Leaderboard'));
+});
+
+test('M12: attempt tabs are a keyboard tab pattern and arrow keys do not switch repeats', async () => {
+  const mounted = await mountApp({
+    hash: '#/runs/run-m12',
+    routes: {
+      '/api/runs': [{ id: 'run-m12', name: 'Tabs', status: 'done' }],
+      '/api/runs/run-m12': {
+        status: 'done',
+        name: 'Tabs',
+        report: {
+          runId: 'run-m12',
+          config: { repeat: 2 },
+          agents: [{ id: 'a', name: 'A' }],
+          scenarios: [{ id: 's', title: 'S' }],
+          attempts: [
+            { agent: 'a', scenario: 's', rep: 1, passed: true, category: 'passed', durationMs: 1000, tests: { passed: 1, total: 1 } },
+            { agent: 'a', scenario: 's', rep: 2, passed: false, category: 'tests_failed', durationMs: 1000, tests: { passed: 0, total: 1 } },
+          ],
+          references: {},
+        },
+        notes: [],
+      },
+    },
+  });
+  mounted.mainEl.querySelector('.cell-btn').click();
+  const tabs = mounted.document.getElementById('cell-dialog-tabs');
+  const tabTests = mounted.document.getElementById('tab-tests');
+  const tabDiff = mounted.document.getElementById('tab-diff');
+  assert.equal(tabTests.getAttribute('role'), 'tab');
+  assert.equal(tabTests.getAttribute('aria-controls'), 'cell-dialog-body');
+  assert.equal(mounted.document.getElementById('cell-dialog-body').getAttribute('role'), 'tabpanel');
+  tabTests.focus();
+  tabs.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+  assert.equal(tabDiff.getAttribute('aria-selected'), 'true');
+  assert.equal(tabTests.getAttribute('aria-selected'), 'false');
+  assert.equal(mounted.document.getElementById('rep-label').textContent, '1 / 2', 'arrow keys on tabs must not change repeats');
+  mounted.window.dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+  assert.equal(mounted.document.getElementById('rep-label').textContent, '1 / 2');
+});
+
+test('M13: chart accessible names carry values, scatter has a Y-axis label and legend', async () => {
+  const mounted = await mountApp({
+    hash: '#/runs/run-m13',
+    routes: {
+      '/api/runs': [{ id: 'run-m13', name: 'Charts', status: 'done' }],
+      '/api/runs/run-m13': {
+        status: 'done',
+        name: 'Charts',
+        report: {
+          runId: 'run-m13',
+          config: { repeat: 1 },
+          agents: [
+            { id: 'a', name: 'Alpha', model: 'm1' },
+            { id: 'b', name: 'Beta', model: 'm2' },
+          ],
+          scenarios: [{ id: 's', title: 'S' }],
+          attempts: [
+            { agent: 'a', scenario: 's', rep: 1, passed: true, category: 'passed', durationMs: 1000 },
+            { agent: 'b', scenario: 's', rep: 1, passed: false, category: 'tests_failed', durationMs: 2000 },
+          ],
+          references: {},
+        },
+        notes: [],
+      },
+    },
+  });
+  const svgs = mounted.mainEl.querySelectorAll('svg');
+  const labels = svgs.map((s) => s.getAttribute('aria-label'));
+  assert.ok(labels.some((l) => l.includes('95 percent confidence intervals') && l.includes('100%')), labels.join('\n'));
+  assert.ok(labels.some((l) => l.includes('Duration scatter') && l.includes('Alpha')), labels.join('\n'));
+  const texts = mounted.mainEl.querySelectorAll('text').map((t) => t.textContent);
+  assert.ok(texts.includes('Beta time'), 'scatter Y axis must be labelled');
+  assert.ok(mounted.mainEl.querySelector('.chart-legend').textContent.includes('Both passed all'));
+});
+
+test('M15: Enter never starts a run; Start needs a click and a confirm naming agents, attempts and quota', async () => {
+  const mounted = await mountApp({
+    hash: '#/new',
+    routes: {
+      '/api/agents': [
+        { id: 'claude', name: 'Claude Code', builtin: false, supportsEffort: true, installed: true },
+      ],
+      '/api/scenarios': [
+        { id: 's1', title: 'S1', category: 'bugs', suites: ['quick'] },
+        { id: 's2', title: 'S2', category: 'perf', suites: ['quick'] },
+      ],
+      '/api/runs': (_url, options) => (options.method === 'POST' ? { id: 'new-run' } : []),
+    },
+  });
+  mounted.mainEl.querySelector('#ag-cb-claude').click();
+  await mounted.flush();
+  const model = mounted.mainEl.querySelector('#ag-model-claude');
+  assert.ok(model, 'selected agent must show model input');
+  model.value = 'sonnet';
+  model.dispatchEvent({ type: 'input' });
+  mounted.mainEl.querySelector('form').dispatchEvent({ type: 'submit' });
+  await mounted.flush();
+  assert.equal(mounted.fetchCalls.filter((c) => c.options.method === 'POST').length, 0, 'Enter/submit must not start a run');
+
+  const start = mounted.mainEl.querySelectorAll('button').find((b) => b.textContent === 'Start Benchmark');
+  assert.equal(start.getAttribute('type'), 'button');
+  start.click();
+  const confirm = mounted.document.getElementById('confirm-dialog');
+  assert.equal(confirm.open, true);
+  const message = mounted.document.getElementById('confirm-dialog-body').textContent;
+  assert.ok(message.includes('Claude Code'), message);
+  assert.ok(message.includes('2 attempts'), message);
+  assert.ok(message.toLowerCase().includes('quota'), message);
+  mounted.document.getElementById('confirm-ok-btn').click();
+  await mounted.flush(200);
+  const posts = mounted.fetchCalls.filter((c) => c.url === '/api/runs' && c.options.method === 'POST');
+  assert.equal(posts.length, 1);
+  assert.deepEqual(JSON.parse(posts[0].options.body).agents, ['claude']);
+});
+
+test('M16: CSV neutralisation covers leading tab and CR', async () => {
+  const lib = await loadLib();
+  assert.equal(lib.neutralizeCsvCell('\t=1+1'), "'\t=1+1");
+  assert.ok(lib.neutralizeCsvCell('\r=1+1').startsWith("\"'\r"));
+});
+
+test('L3: malformed percent-encoding routes to a not-found state', async () => {
+  const lib = await loadLib();
+  assert.equal(lib.parseHash('#/runs/%').route, 'not-found');
+  const mounted = await mountApp({ hash: '#/runs/%', routes: { '/api/runs': [] } });
+  assert.ok(mounted.mainEl.textContent.includes('Page not found'));
+  assert.equal(mounted.mainEl.textContent.includes('Benchmark Runs'), false);
+});
+
+test('L7: missing costs/rates always sort last regardless of direction', async () => {
+  const lib = await loadLib();
+  const runs = [{ id: 'known', costUsd: 0.01 }, { id: 'missing', costUsd: null }];
+  assert.deepEqual(lib.sortRuns(runs, 'costUsd', 'desc').map((r) => r.id), ['known', 'missing']);
+  assert.deepEqual(lib.sortRuns(runs, 'costUsd', 'asc').map((r) => r.id), ['known', 'missing']);
+
+  const matrix = lib.buildMatrix({
+    agents: [{ id: 'a', name: 'A' }],
+    scenarios: [{ id: 's1', title: 'S1' }, { id: 's2', title: 'S2' }],
+    attempts: [
+      { agent: 'a', scenario: 's1', rep: 1, state: 'done', passed: true },
+      { agent: 'a', scenario: 's2', rep: 1, state: 'waiting' },
+    ],
+  });
+  const key = matrix.columns[0].key;
+  assert.deepEqual(lib.sortMatrixRows(matrix.rows, key, 'asc').map((r) => r.scenario.id), ['s1', 's2']);
+  assert.deepEqual(lib.sortMatrixRows(matrix.rows, key, 'desc').map((r) => r.scenario.id), ['s1', 's2']);
+
+  const entries = [
+    { agentName: 'A', attempts: 1, solveRate: 1, medianDurationMs: 10, costPerSolve: 0.01 },
+    { agentName: 'B', attempts: 1, solveRate: 1, medianDurationMs: null, costPerSolve: null },
+  ];
+  assert.deepEqual(lib.sortLeaderboard(entries, 'medianDurationMs', 'desc').map((e) => e.agentName), ['A', 'B']);
+  assert.deepEqual(lib.sortLeaderboard(entries, 'costPerSolve', 'desc').map((e) => e.agentName), ['A', 'B']);
+});
+
+test('L9: environment errors are excluded from every solve rate and always shown as an Errors count', async () => {
+  const lib = await loadLib();
+  const attempts = [];
+  for (let rep = 1; rep <= 15; rep++) {
+    attempts.push({
+      agent: 'a', scenario: 's', rep,
+      state: 'done',
+      passed: rep <= 12,
+      category: rep <= 12 ? 'passed' : 'timeout',
+      reason: rep <= 12 ? null : 'timed out',
+      durationMs: 1000,
+      tests: { passed: rep <= 12 ? 1 : 0, total: 1, failures: [] },
+    });
+  }
+  const matrix = lib.buildMatrix({
+    id: 'run-l9', status: 'done', repeat: 15,
+    agents: [{ id: 'a', name: 'A', model: 'm' }],
+    scenarios: [{ id: 's', title: 'S' }],
+    attempts,
+  });
+  const col = matrix.columns[0];
+  assert.equal(col.passed, 12);
+  assert.equal(col.total, 12);
+  assert.equal(col.errors, 3);
+  assert.equal(col.passRate, 1);
+  const cell = matrix.rows[0].cells[col.key];
+  assert.equal(cell.validCount, 12);
+  assert.equal(cell.attemptCount, 15);
+  assert.equal(cell.envErrorCount, 3);
+  assert.equal(cell.passRate, 1);
+
+  const runsPage = await mountApp({
+    hash: '#/runs',
+    routes: {
+      '/api/runs': [{
+        id: 'run-l9', name: 'Errors', status: 'done',
+        attempts: 15, passed: 12, errors: 3,
+        agents: [{ id: 'a', name: 'A' }], scenarios: ['s'], repeat: 15, total: 15, finished: 15, costUsd: null,
+      }],
+    },
+  });
+  assert.ok(runsPage.mainEl.textContent.includes('12/12 (100%)'), runsPage.mainEl.textContent);
+  const headers = runsPage.mainEl.querySelectorAll('thead th').map((th) => th.textContent);
+  assert.ok(headers.includes('Errors'), 'runs list must have a separate Errors column');
+  const rowCells = runsPage.mainEl.querySelectorAll('tbody td').map((td) => td.textContent);
+  assert.ok(rowCells.includes('3'), `errors count must render, got ${JSON.stringify(rowCells)}`);
+
+  const runPage = await mountApp({
+    hash: '#/runs/run-l9',
+    routes: {
+      '/api/runs': [{ id: 'run-l9', name: 'Errors', status: 'done' }],
+      '/api/runs/run-l9': {
+        status: 'done',
+        name: 'Errors',
+        report: {
+          runId: 'run-l9',
+          config: { repeat: 15 },
+          agents: [{ id: 'a', name: 'A', model: 'm' }],
+          scenarios: [{ id: 's', title: 'S' }],
+          attempts,
+          references: {},
+        },
+        notes: [],
+      },
+    },
+  });
+  assert.ok(runPage.mainEl.textContent.includes('100% (12/12)'));
+  assert.ok(runPage.mainEl.textContent.includes('3 err'), 'matrix header must show the error count');
+  const regexBtn = runPage.mainEl.querySelectorAll('button').find((b) => b.textContent === '.*');
+  assert.equal(regexBtn.getAttribute('aria-label'), 'Use regular expression search');
+});
+
+test('L10: stale diff/log responses cannot render under the wrong repeat', async () => {
+  let resolveRep1Diff;
+  let resolveRep2Log;
+  const rep1Diff = new Promise((resolve) => { resolveRep1Diff = resolve; });
+  const rep2Log = new Promise((resolve) => { resolveRep2Log = resolve; });
+  const mounted = await mountApp({
+    hash: '#/runs/run-l10',
+    routes: {
+      '/api/runs': [{ id: 'run-l10', name: 'Race', status: 'done' }],
+      '/api/runs/run-l10': {
+        status: 'done',
+        name: 'Race',
+        report: {
+          runId: 'run-l10',
+          config: { repeat: 2 },
+          agents: [{ id: 'a', name: 'A' }],
+          scenarios: [{ id: 's', title: 'S' }],
+          attempts: [
+            { agent: 'a', scenario: 's', rep: 1, passed: true, category: 'passed', durationMs: 1000, files: { diff: 'attempts/rep1.diff', log: 'attempts/rep1.log' } },
+            { agent: 'a', scenario: 's', rep: 2, passed: false, category: 'tests_failed', durationMs: 1000, files: { diff: 'attempts/rep2.diff', log: 'attempts/rep2.log' } },
+          ],
+          references: {},
+        },
+        notes: [],
+      },
+      '/api/runs/run-l10/files/attempts/rep1.diff': () => rep1Diff,
+      '/api/runs/run-l10/files/attempts/rep2.diff': () => new Promise(() => {}),
+      '/api/runs/run-l10/files/attempts/rep1.log': () => new Promise(() => {}),
+      '/api/runs/run-l10/files/attempts/rep2.log': () => rep2Log,
+    },
+  });
+  mounted.mainEl.querySelector('.cell-btn').click();
+  mounted.document.getElementById('tab-diff').click();
+  mounted.document.getElementById('rep-next-btn').click();
+  resolveRep1Diff('+REP1DIFF');
+  await mounted.flush(200);
+  assert.equal(mounted.document.getElementById('cell-dialog-body').textContent.includes('REP1DIFF'), false);
+
+  mounted.document.getElementById('tab-log').click();
+  mounted.document.getElementById('rep-prev-btn').click();
+  resolveRep2Log('REP2LOG');
+  await mounted.flush(200);
+  assert.equal(mounted.document.getElementById('cell-dialog-body').textContent.includes('REP2LOG'), false);
+});
+
+test('server finding 7: form names, tabpanel wiring, checkbox hit target and picker options', async () => {
+  const mounted = await mountApp({
+    hash: '#/new',
+    routes: {
+      '/api/agents': [{ id: 'claude', name: 'Claude Code', builtin: false, supportsEffort: true, installed: true }],
+      '/api/scenarios': [{ id: 's1', title: 'S1', suites: ['quick'] }],
+      '/api/runs': [{ id: 'r1', name: 'Run 1', status: 'done' }],
+    },
+  });
+  const model = mounted.mainEl.querySelector('#ag-model-claude');
+  assert.equal(model.getAttribute('name'), 'model');
+  assert.equal(model.getAttribute('autocomplete'), 'off');
+  const repeat = mounted.mainEl.querySelector('#new-repeat');
+  assert.equal(repeat.getAttribute('name'), 'repeat');
+  assert.equal(repeat.getAttribute('autocomplete'), 'off');
+  assert.equal(repeat.getAttribute('inputmode'), 'numeric');
+  assert.equal(mounted.document.getElementById('tab-tests').getAttribute('aria-controls'), 'cell-dialog-body');
+  assert.equal(mounted.document.getElementById('cell-dialog-body').getAttribute('role'), 'tabpanel');
+
+  const runs = await mountApp({
+    hash: '#/runs',
+    routes: { '/api/runs': [{ id: 'r1', name: 'Run 1', status: 'done' }] },
+  });
+  const checkbox = runs.mainEl.querySelector('tbody input[type="checkbox"]');
+  assert.equal(checkbox.getAttribute('name'), 'compare');
+  assert.equal(checkbox.parentNode.tagName, 'LABEL');
+  assert.ok(checkbox.parentNode.className.includes('check-hit'));
+  runs.document.getElementById('run-picker-btn').click();
+  await runs.flush(200);
+  const list = runs.document.getElementById('picker-list');
+  assert.equal(list.getAttribute('role'), 'listbox');
+  const options = list.querySelectorAll('button[role="option"]');
+  assert.ok(options.length >= 1, 'picker items must expose role=option');
 });

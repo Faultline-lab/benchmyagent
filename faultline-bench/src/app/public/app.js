@@ -69,7 +69,59 @@ const confirmOkBtn = document.getElementById('confirm-ok-btn');
 let activeCleanup = null;
 let dialogContext = null;
 let routeToken = 0;
+let routeQueue = Promise.resolve();
 let confirmCleanup = null;
+
+const TAB_KEYS = ['tests', 'diff', 'log', 'picture', 'details'];
+const TAB_LABELS = { tests: 'Tests', diff: 'Diff', log: 'Log', picture: 'Picture', details: 'Details' };
+
+function selectDialogTab(tab, focus) {
+  if (!dialogContext) return;
+  dialogContext.activeTab = tab;
+  renderDialogBody(dialogContext);
+  if (focus) document.getElementById(`tab-${tab}`)?.focus();
+}
+
+function initDialogTabs() {
+  setChildren(
+    cellDialogTabs,
+    ...TAB_KEYS.map((t) =>
+      h(
+        'button',
+        {
+          id: `tab-${t}`,
+          type: 'button',
+          role: 'tab',
+          className: 'tab-btn',
+          'aria-controls': 'cell-dialog-body',
+          'aria-selected': t === 'tests' ? 'true' : 'false',
+          tabindex: t === 'tests' ? '0' : '-1',
+          'data-focus-key': `tab:${t}`,
+          onClick: () => selectDialogTab(t, true),
+        },
+        TAB_LABELS[t]
+      )
+    )
+  );
+  cellDialogTabs.addEventListener('keydown', (e) => {
+    if (!dialogContext) return;
+    const idx = TAB_KEYS.indexOf(dialogContext.activeTab);
+    let nextIdx = null;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % TAB_KEYS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + TAB_KEYS.length) % TAB_KEYS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = TAB_KEYS.length - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    selectDialogTab(TAB_KEYS[nextIdx], true);
+  });
+}
+
+function closeAllDialogs() {
+  if (cellDialog.open) cellDialog.close();
+  if (pickerDialog.open) pickerDialog.close();
+  if (confirmDialog.open) confirmDialog.close();
+}
 
 function isInside(parent, node) {
   let cur = node;
@@ -522,19 +574,21 @@ window.addEventListener('keydown', (e) => {
 
 // ---------- Route 1: #/runs ----------
 
-async function renderRunsList() {
+async function renderRunsList(token = routeToken) {
   showStateBox('Loading runs…', 'Fetching benchmark history from the local server.');
   let runs;
   try {
     runs = await apiGet('/api/runs');
   } catch (err) {
+    if (token !== routeToken) return null;
     showStateBox(
       'Unable to load runs',
       err.message,
-      h('button', { type: 'button', className: 'btn btn-primary', onClick: renderRunsList }, 'Retry')
+      h('button', { type: 'button', className: 'btn btn-primary', onClick: () => route() }, 'Retry')
     );
-    return;
+    return null;
   }
+  if (token !== routeToken) return null;
 
   let query = '';
   let sortKey = 'startedAt';
@@ -574,6 +628,7 @@ async function renderRunsList() {
         h('label', { className: 'sr-only', for: 'runs-filter-input' }, 'Filter runs'),
         h('input', {
           id: 'runs-filter-input',
+          name: 'filter',
           type: 'search',
           autocomplete: 'off',
           spellcheck: 'false',
@@ -596,15 +651,17 @@ async function renderRunsList() {
     );
 
     if (!runs.length) {
-      setChildren(
-        mainEl,
-        head,
-        h(
-          'div',
-          { className: 'empty-box' },
-          h('h2', { textContent: 'No runs recorded yet' }),
-          h('p', { className: 'muted', textContent: 'Configure agents and tasks to start your first local benchmark.' }),
-          h('a', { href: '#/new', className: 'btn btn-primary' }, 'Create First Run')
+      preserveFocus(mainEl, () =>
+        setChildren(
+          mainEl,
+          head,
+          h(
+            'div',
+            { className: 'empty-box' },
+            h('h2', { textContent: 'No runs recorded yet' }),
+            h('p', { className: 'muted', textContent: 'Configure agents and tasks to start your first local benchmark.' }),
+            h('a', { href: '#/new', className: 'btn btn-primary' }, 'Create First Run')
+          )
         )
       );
       return;
@@ -621,6 +678,7 @@ async function renderRunsList() {
           {
             type: 'button',
             className: 'sort-btn',
+            'data-focus-key': `sort:${key}`,
             onClick: () => {
               if (sortKey === key) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
               else {
@@ -639,7 +697,8 @@ async function renderRunsList() {
       'tbody',
       {},
       ...sorted.map((r) => {
-        const solveRate = r.attempts ? r.passed / r.attempts : null;
+        const validAttempts = Math.max(0, (r.attempts || 0) - (r.errors || 0));
+        const solveRate = validAttempts ? (r.passed || 0) / validAttempts : null;
         const agentsSummary = (r.agents || [])
           .map((a) => `${a.name || a.id}${a.model ? ` (${a.model})` : ''}`)
           .join(', ');
@@ -661,24 +720,29 @@ async function renderRunsList() {
                   `${r.passed || 0}/${r.attempts || 0} of ${r.total} planned `,
                   h('span', { className: 'pill warn' }, 'partial')
                 )
-              : `${r.passed || 0}/${r.attempts || 0} (${fmtPct(solveRate)})`;
+              : `${r.passed || 0}/${validAttempts} (${fmtPct(solveRate)})`;
         return h(
           'tr',
           {},
           h(
             'td',
             {},
-            h('input', {
-              type: 'checkbox',
-              'aria-label': `Select ${r.name || r.id} for compare`,
-              checked: selectedForCompare.has(r.id),
-              onChange: (e) => {
-                if (e.target.checked) selectedForCompare.add(r.id);
-                else selectedForCompare.delete(r.id);
-                cmpBtn.disabled = selectedForCompare.size < 2;
-                cmpBtn.textContent = `Compare Selected (${selectedForCompare.size})`;
-              },
-            })
+            h(
+              'label',
+              { className: 'check-hit' },
+              h('input', {
+                type: 'checkbox',
+                name: 'compare',
+                'aria-label': `Select ${r.name || r.id} for compare`,
+                checked: selectedForCompare.has(r.id),
+                onChange: (e) => {
+                  if (e.target.checked) selectedForCompare.add(r.id);
+                  else selectedForCompare.delete(r.id);
+                  cmpBtn.disabled = selectedForCompare.size < 2;
+                  cmpBtn.textContent = `Compare Selected (${selectedForCompare.size})`;
+                },
+              })
+            )
           ),
           h(
             'td',
@@ -692,9 +756,9 @@ async function renderRunsList() {
           h(
             'td',
             { className: 'tabular' },
-            solvedCell,
-            r.errors > 0 ? h('span', { className: 'pill bad' }, ` ${r.errors} err`) : null
+            solvedCell
           ),
+          h('td', { className: 'tabular' }, String(r.errors || 0)),
           h('td', { className: 'tabular' }, costNode(r.costUsd, allBuiltin)),
           h('td', { className: 'tabular' }, fmtDate(r.startedAt)),
           h('td', { className: 'tabular' }, fmtDuration(durMs))
@@ -702,33 +766,36 @@ async function renderRunsList() {
       })
     );
 
-    setChildren(
-      mainEl,
-      head,
-      h(
-        'div',
-        { className: 'table-scroll' },
+    preserveFocus(mainEl, () =>
+      setChildren(
+        mainEl,
+        head,
         h(
-          'table',
-          { className: 'data-table' },
+          'div',
+          { className: 'table-scroll' },
           h(
-            'thead',
-            {},
+            'table',
+            { className: 'data-table' },
             h(
-              'tr',
+              'thead',
               {},
-              h('th', { scope: 'col' }, 'Select'),
-              thSort('Run', 'name'),
-              thSort('Status', 'status'),
-              h('th', { scope: 'col' }, 'Agents'),
-              h('th', { scope: 'col' }, 'Tasks'),
-              thSort('Solved', 'solveRate'),
-              thSort('Cost', 'costUsd'),
-              thSort('Started', 'startedAt'),
-              h('th', { scope: 'col' }, 'Duration')
-            )
-          ),
-          tbody
+              h(
+                'tr',
+                {},
+                h('th', { scope: 'col' }, 'Select'),
+                thSort('Run', 'name'),
+                thSort('Status', 'status'),
+                h('th', { scope: 'col' }, 'Agents'),
+                h('th', { scope: 'col' }, 'Tasks'),
+                thSort('Solved', 'solveRate'),
+                thSort('Errors', 'errors'),
+                thSort('Cost', 'costUsd'),
+                thSort('Started', 'startedAt'),
+                h('th', { scope: 'col' }, 'Duration')
+              )
+            ),
+            tbody
+          )
         )
       )
     );
@@ -740,6 +807,7 @@ async function renderRunsList() {
     timer = setInterval(async () => {
       try {
         runs = await apiGet('/api/runs');
+        if (token !== routeToken) return;
         draw();
         if (!runs.some((r) => r.status === 'running')) clearInterval(timer);
       } catch {
@@ -754,19 +822,21 @@ async function renderRunsList() {
 
 // ---------- Route 2: #/new ----------
 
-async function renderNewRun() {
+async function renderNewRun(token = routeToken) {
   showStateBox('Loading configuration…', 'Detecting installed agents and benchmark scenarios.');
   let agents, scenarios;
   try {
     [agents, scenarios] = await Promise.all([apiGet('/api/agents'), apiGet('/api/scenarios')]);
   } catch (err) {
+    if (token !== routeToken) return null;
     showStateBox(
       'Unable to load agents or scenarios',
       err.message,
-      h('button', { type: 'button', className: 'btn btn-primary', onClick: renderNewRun }, 'Retry')
+      h('button', { type: 'button', className: 'btn btn-primary', onClick: () => route() }, 'Retry')
     );
-    return;
+    return null;
   }
+  if (token !== routeToken) return null;
 
   const selectedAgents = new Set();
   const models = {};
@@ -783,6 +853,72 @@ async function renderNewRun() {
   let timeoutSec = '';
   let submitError = null;
   let submitting = false;
+
+  const requestStart = () => {
+    if (submitting) return;
+    if (!selectedAgents.size) {
+      submitError = 'Select at least one agent.';
+      draw();
+      return;
+    }
+    if (!selectedScenarios.size) {
+      submitError = 'Select at least one task.';
+      draw();
+      return;
+    }
+    const repNum = Number(repeat);
+    if (!Number.isInteger(repNum) || repNum < 1 || repNum > 20) {
+      submitError = 'Repeats must be a whole number from 1 to 20.';
+      draw();
+      return;
+    }
+
+    const payload = {
+      agents: [...selectedAgents],
+      scenarios: [...selectedScenarios],
+      repeat: repNum,
+      models: {},
+      efforts: {},
+    };
+    for (const id of selectedAgents) {
+      if (models[id] && models[id].trim()) payload.models[id] = models[id].trim();
+      if (efforts[id]) payload.efforts[id] = efforts[id];
+    }
+    if (timeoutSec !== '' && Number(timeoutSec) > 0) {
+      payload.timeoutSec = Number(timeoutSec);
+    }
+
+    const agentNames = [...selectedAgents]
+      .map((id) => agents.find((a) => a.id === id)?.name || id)
+      .join(', ');
+    const total = selectedAgents.size * selectedScenarios.size * repNum;
+    const usesAi = agents.some((a) => selectedAgents.has(a.id) && !a.builtin);
+    const message =
+      `Start ${agentNames} on ${selectedScenarios.size} task${selectedScenarios.size === 1 ? '' : 's'} × ${repNum} repeat${repNum === 1 ? '' : 's'} = ${total} attempts? ` +
+      (usesAi
+        ? 'Selected coding agents run with auto-approve permissions and consume your own AI subscription or API quota.'
+        : 'Built-in agents run locally with no AI usage.');
+
+    openConfirm(
+      'Start Benchmark Run',
+      message,
+      'Start Run',
+      async () => {
+        submitting = true;
+        submitError = null;
+        draw();
+        try {
+          const res = await apiPost('/api/runs', payload);
+          window.location.hash = `#/runs/${encodeURIComponent(res.id)}`;
+        } catch (err) {
+          submitting = false;
+          submitError = err.message;
+          draw();
+        }
+      },
+      'btn btn-primary'
+    );
+  };
 
   const draw = () => {
     const visibleScenarios =
@@ -807,6 +943,7 @@ async function renderNewRun() {
         { className: 'agent-row' },
         h('input', {
           id: cbId,
+          name: 'agents',
           type: 'checkbox',
           checked,
           disabled: !allowSelect,
@@ -834,6 +971,7 @@ async function renderNewRun() {
                 h('label', { className: 'sr-only', for: modelId }, `Model for ${ag.name}`),
                 h('input', {
                   id: modelId,
+                  name: 'model',
                   type: 'text',
                   autocomplete: 'off',
                   spellcheck: 'false',
@@ -849,6 +987,7 @@ async function renderNewRun() {
                   'select',
                   {
                     id: effortId,
+                    name: 'effort',
                     className: 'compact-select',
                     disabled: !checked || !ag.supportsEffort,
                     title: ag.supportsEffort ? 'Reasoning effort' : 'Effort flag not supported by this CLI',
@@ -897,6 +1036,7 @@ async function renderNewRun() {
           type: 'button',
           className: 'btn btn-sm',
           'aria-pressed': suiteFilter === su,
+          'data-focus-key': `suite:${su}`,
           onClick: () => {
             suiteFilter = su;
             selectedScenarios.clear();
@@ -916,6 +1056,7 @@ async function renderNewRun() {
         { className: 'scenario-item' },
         h('input', {
           id: cbId,
+          name: 'scenarios',
           type: 'checkbox',
           checked: selectedScenarios.has(sc.id),
           onChange: (e) => {
@@ -940,52 +1081,9 @@ async function renderNewRun() {
     const form = h(
       'form',
       {
-        onSubmit: async (e) => {
+        // Enter in any field must never start a paid run: starting requires a click + confirm.
+        onSubmit: (e) => {
           e.preventDefault();
-          if (submitting) return;
-          if (!selectedAgents.size) {
-            submitError = 'Select at least one agent.';
-            draw();
-            return;
-          }
-          if (!selectedScenarios.size) {
-            submitError = 'Select at least one task.';
-            draw();
-            return;
-          }
-          const repNum = Number(repeat);
-          if (!Number.isInteger(repNum) || repNum < 1 || repNum > 20) {
-            submitError = 'Repeats must be a whole number from 1 to 20.';
-            draw();
-            return;
-          }
-
-          const payload = {
-            agents: [...selectedAgents],
-            scenarios: [...selectedScenarios],
-            repeat: repNum,
-            models: {},
-            efforts: {},
-          };
-          for (const id of selectedAgents) {
-            if (models[id] && models[id].trim()) payload.models[id] = models[id].trim();
-            if (efforts[id]) payload.efforts[id] = efforts[id];
-          }
-          if (timeoutSec !== '' && Number(timeoutSec) > 0) {
-            payload.timeoutSec = Number(timeoutSec);
-          }
-
-          submitting = true;
-          submitError = null;
-          draw();
-          try {
-            const res = await apiPost('/api/runs', payload);
-            window.location.hash = `#/runs/${encodeURIComponent(res.id)}`;
-          } catch (err) {
-            submitting = false;
-            submitError = err.message;
-            draw();
-          }
         },
       },
       h(
@@ -1028,9 +1126,12 @@ async function renderNewRun() {
             'Repeats (1–20):',
             h('input', {
               id: 'new-repeat',
+              name: 'repeat',
               type: 'number',
               min: 1,
               max: 20,
+              autocomplete: 'off',
+              inputmode: 'numeric',
               className: 'num-input',
               value: repeat,
               onInput: (e) => {
@@ -1049,9 +1150,12 @@ async function renderNewRun() {
             'Timeout (sec, optional):',
             h('input', {
               id: 'new-timeout',
+              name: 'timeoutSec',
               type: 'number',
               min: 10,
               max: 7200,
+              autocomplete: 'off',
+              inputmode: 'numeric',
               className: 'num-input',
               placeholder: 'Default…',
               value: timeoutSec,
@@ -1088,14 +1192,14 @@ async function renderNewRun() {
           { className: 'toolbar-row' },
           h(
             'button',
-            { type: 'submit', className: 'btn btn-primary', disabled: submitting || totalAttempts === 0 },
+            { type: 'button', className: 'btn btn-primary', disabled: submitting || totalAttempts === 0, onClick: requestStart },
             submitting ? 'Starting…' : 'Start Benchmark'
           )
         )
       )
     );
 
-    setChildren(mainEl, form);
+    preserveFocus(mainEl, () => setChildren(mainEl, form));
   };
 
   draw();
@@ -1115,38 +1219,30 @@ function renderDialogBody(ctx) {
   repPrevBtn.disabled = repIndex <= 0;
   repNextBtn.disabled = repIndex >= cell.attempts.length - 1;
 
-  const tabs = ['tests', 'diff', 'log', 'picture', 'details'];
-  const tabLabels = { tests: 'Tests', diff: 'Diff', log: 'Log', picture: 'Picture', details: 'Details' };
-  setChildren(
-    cellDialogTabs,
-    ...tabs.map((t) =>
-      h(
-        'button',
-        {
-          type: 'button',
-          role: 'tab',
-          className: 'tab-btn',
-          'aria-selected': activeTab === t ? 'true' : 'false',
-          onClick: () => {
-            ctx.activeTab = t;
-            renderDialogBody(ctx);
-          },
-        },
-        tabLabels[t]
-      )
-    )
-  );
+  const tabs = TAB_KEYS;
+  for (const t of tabs) {
+    const btn = document.getElementById(`tab-${t}`);
+    if (!btn) continue;
+    const selected = activeTab === t;
+    btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+    btn.setAttribute('tabindex', selected ? '0' : '-1');
+  }
 
-  // Sync note form
+  // Sync note draft from storage only when the attempt changes (tab switches keep drafts)
   const currentNote = attempt
     ? (runModel.notes || []).find(
         (n) => n.agent === attempt.agent && n.scenario === attempt.scenario && n.rep === attempt.rep
       ) || null
     : null;
-  ctx.draftRating = currentNote ? currentNote.rating || null : null;
+  const draftKey = attempt ? attemptKey(attempt.agent, attempt.scenario, attempt.rep) : '';
+  if (ctx.draftKey !== draftKey) {
+    ctx.draftKey = draftKey;
+    ctx.draftRating = currentNote ? currentNote.rating || null : null;
+    ctx.draftComment = currentNote ? currentNote.comment || '' : '';
+    noteCommentInput.value = ctx.draftComment;
+  }
   noteUpBtn.setAttribute('aria-pressed', ctx.draftRating === 'up' ? 'true' : 'false');
   noteDownBtn.setAttribute('aria-pressed', ctx.draftRating === 'down' ? 'true' : 'false');
-  noteCommentInput.value = currentNote ? currentNote.comment || '' : '';
   noteStatus.textContent = '';
 
   if (!attempt) {
@@ -1156,10 +1252,13 @@ function renderDialogBody(ctx) {
 
   if (activeTab === 'tests') {
     if (attempt.state !== 'done') {
-      setChildren(
-        cellDialogBody,
-        h('p', { className: 'muted', textContent: attempt.state === 'running' ? 'Attempt is currently running…' : 'Waiting in queue…' })
-      );
+      const message =
+        attempt.state === 'running'
+          ? 'Attempt is currently running…'
+          : ctx.runStatus && ctx.runStatus !== 'running'
+            ? 'Not run (run stopped).'
+            : 'Waiting in queue…';
+      setChildren(cellDialogBody, h('p', { className: 'muted', textContent: message }));
       return;
     }
     const failures = attempt.tests?.failures || [];
@@ -1186,9 +1285,11 @@ function renderDialogBody(ctx) {
       return;
     }
     setChildren(cellDialogBody, h('p', { className: 'muted', textContent: 'Loading diff…' }));
+    const stillCurrent = () =>
+      cellDialog.open && dialogContext === ctx && ctx.activeTab === 'diff' && ctx.cell.attempts[ctx.repIndex] === attempt;
     apiText(runFileUrl(runId, attempt.files.diff))
       .then((txt) => {
-        if (!cellDialog.open || ctx.activeTab !== 'diff') return;
+        if (!stillCurrent()) return;
         const lines = parseDiffLines(txt);
         if (!lines.length) {
           setChildren(cellDialogBody, h('p', { className: 'muted', textContent: 'No code changes.' }));
@@ -1204,7 +1305,7 @@ function renderDialogBody(ctx) {
         );
       })
       .catch((err) => {
-        if (cellDialog.open && ctx.activeTab === 'diff') {
+        if (stillCurrent()) {
           setChildren(cellDialogBody, h('p', { className: 'error-inline', textContent: err.message }));
         }
       });
@@ -1226,13 +1327,15 @@ function renderDialogBody(ctx) {
       return;
     }
     setChildren(cellDialogBody, h('p', { className: 'muted', textContent: 'Loading log…' }));
+    const stillCurrent = () =>
+      cellDialog.open && dialogContext === ctx && ctx.activeTab === 'log' && ctx.cell.attempts[ctx.repIndex] === attempt;
     apiText(runFileUrl(runId, attempt.files.log))
       .then((txt) => {
-        if (!cellDialog.open || ctx.activeTab !== 'log') return;
+        if (!stillCurrent()) return;
         setChildren(cellDialogBody, h('pre', { className: 'log-pre', textContent: txt || 'Empty log.' }));
       })
       .catch((err) => {
-        if (cellDialog.open && ctx.activeTab === 'log') {
+        if (stillCurrent()) {
           setChildren(cellDialogBody, h('p', { className: 'error-inline', textContent: err.message }));
         }
       });
@@ -1325,8 +1428,8 @@ function renderDialogBody(ctx) {
 }
 
 function openCellDialog(ctx) {
-  dialogContext = ctx;
-  renderDialogBody(ctx);
+  dialogContext = { ...ctx, runStatus: ctx.runStatus || ctx.runModel?.status || null };
+  renderDialogBody(dialogContext);
   if (!cellDialog.open) cellDialog.showModal();
 }
 
@@ -1348,6 +1451,8 @@ repNextBtn.addEventListener('click', () => {
 
 window.addEventListener('keydown', (e) => {
   if (!cellDialog.open || !dialogContext) return;
+  if (e.defaultPrevented) return;
+  if (isInside(cellDialogTabs, document.activeElement)) return;
   const tag = document.activeElement?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   if (e.key === 'ArrowLeft' && dialogContext.repIndex > 0) {
@@ -1359,6 +1464,10 @@ window.addEventListener('keydown', (e) => {
     dialogContext.repIndex++;
     renderDialogBody(dialogContext);
   }
+});
+
+noteCommentInput.addEventListener('input', () => {
+  if (dialogContext) dialogContext.draftComment = noteCommentInput.value;
 });
 
 noteUpBtn.addEventListener('click', () => {
@@ -1409,7 +1518,7 @@ noteForm.addEventListener('submit', async (e) => {
 
 // ---------- Route 3: #/runs/:id (Promptfoo-style Live + Finished Matrix) ----------
 
-async function renderRunDetail(runId, params) {
+async function renderRunDetail(runId, params, token = routeToken) {
   document.title = `${runId} — Faultline Bench`;
   showStateBox('Loading run…', `Fetching data for ${runId}.`);
 
@@ -1420,13 +1529,15 @@ async function renderRunDetail(runId, params) {
       apiGet('/api/runs').catch(() => []),
     ]);
   } catch (err) {
+    if (token !== routeToken) return null;
     showStateBox(
       err.status === 404 ? 'Run not found' : 'Unable to load run',
       err.message,
       h('a', { href: '#/runs', className: 'btn btn-primary' }, 'Back to Runs')
     );
-    return;
+    return null;
   }
+  if (token !== routeToken) return null;
 
   let runModel = hydrateRun(runId, apiRun);
   let state = parseRunParams(params);
@@ -1469,6 +1580,7 @@ async function renderRunDetail(runId, params) {
   };
 
   if (state.cmp) await loadComparisonRun(state.cmp);
+  if (token !== routeToken) return null;
 
   const draw = () => {
     const matrix = buildMatrix(runModel, runModel.notes);
@@ -1504,6 +1616,7 @@ async function renderRunDetail(runId, params) {
           h('label', { className: 'sr-only', for: 'rename-run-input' }, 'Run name'),
           h('input', {
             id: 'rename-run-input',
+            name: 'name',
             type: 'text',
             maxlength: 120,
             autocomplete: 'off',
@@ -1564,6 +1677,10 @@ async function renderRunDetail(runId, params) {
                     await apiPost(`/api/runs/${encodeURIComponent(runId)}/stop`, {});
                     runModel.status = 'stopped';
                     if (es) es.close();
+                    if (liveTimer) {
+                      clearInterval(liveTimer);
+                      liveTimer = null;
+                    }
                     draw();
                   }
                 );
@@ -1611,6 +1728,7 @@ async function renderRunDetail(runId, params) {
       ((runModel.finished || 0) < runModel.total || runModel.status === 'stopped');
     const passedTotal = matrix.columns.reduce((s, c) => s + c.passed, 0);
     const doneTotal = matrix.columns.reduce((s, c) => s + c.total, 0);
+    const errorsTotal = matrix.columns.reduce((s, c) => s + (c.errors || 0), 0);
     const progressStrip =
       runModel.status === 'running' || isPartialRun || sseDisconnected || runModel.error
         ? h(
@@ -1629,6 +1747,7 @@ async function renderRunDetail(runId, params) {
                   { className: 'tabular' },
                   `${runModel.finished || 0} / ${runModel.total || 0} attempts completed`
                 ),
+            h('span', { className: 'tabular' }, `${errorsTotal} errors`),
             sseDisconnected
               ? h('span', { className: 'error-inline' }, 'Live stream disconnected — reconnecting…')
               : null,
@@ -1673,6 +1792,8 @@ async function renderRunDetail(runId, params) {
             { className: 'col-check' },
             h('input', {
               type: 'checkbox',
+              name: 'hide',
+              'data-focus-key': `col:${c.key}`,
               checked: isShown,
               onChange: (e) => {
                 const nextHide = new Set(state.hide);
@@ -1693,6 +1814,7 @@ async function renderRunDetail(runId, params) {
       'select',
       {
         id: 'cmp-run-select',
+        name: 'cmp',
         className: 'compact-select',
         'aria-label': 'Compare against another run',
         onChange: async (e) => {
@@ -1817,6 +1939,7 @@ async function renderRunDetail(runId, params) {
                 type: 'button',
                 className: 'btn mode-btn',
                 'aria-pressed': state.mode === val ? 'true' : 'false',
+                'data-focus-key': `mode:${val}`,
                 onClick: () => {
                   state.mode = val;
                   syncHash();
@@ -1833,6 +1956,7 @@ async function renderRunDetail(runId, params) {
           h('label', { className: 'sr-only', for: 'matrix-search' }, 'Search tasks, agents, tests, or failures'),
           h('input', {
             id: 'matrix-search',
+            name: 'q',
             type: 'search',
             autocomplete: 'off',
             spellcheck: 'false',
@@ -1856,6 +1980,7 @@ async function renderRunDetail(runId, params) {
               className: 'btn btn-sm',
               'aria-pressed': state.regex ? 'true' : 'false',
               title: 'Toggle regular expression search',
+              'aria-label': 'Use regular expression search',
               onClick: () => {
                 state.regex = !state.regex;
                 syncHash();
@@ -1871,9 +1996,12 @@ async function renderRunDetail(runId, params) {
           'Max $',
           h('input', {
             id: 'max-cost-input',
+            name: 'maxCost',
             type: 'number',
             step: '0.01',
             min: '0',
+            autocomplete: 'off',
+            inputmode: 'decimal',
             className: 'num-input',
             placeholder: 'Any…',
             value: state.maxCost != null ? String(state.maxCost) : '',
@@ -1891,9 +2019,12 @@ async function renderRunDetail(runId, params) {
           'Max s',
           h('input', {
             id: 'max-time-input',
+            name: 'maxTime',
             type: 'number',
             step: '1',
             min: '0',
+            autocomplete: 'off',
+            inputmode: 'numeric',
             className: 'num-input',
             placeholder: 'Any…',
             value: state.maxTime != null ? String(state.maxTime) : '',
@@ -1915,6 +2046,7 @@ async function renderRunDetail(runId, params) {
             type: 'button',
             className: 'btn btn-sm',
             'aria-pressed': state.charts ? 'true' : 'false',
+            'data-focus-key': 'toggle:charts',
             onClick: () => {
               chartsTouched = true;
               state.charts = !state.charts;
@@ -1930,6 +2062,7 @@ async function renderRunDetail(runId, params) {
             type: 'button',
             className: 'btn btn-sm',
             'aria-pressed': state.pictures ? 'true' : 'false',
+            'data-focus-key': 'toggle:pictures',
             onClick: () => {
               state.pictures = !state.pictures;
               syncHash();
@@ -1944,6 +2077,7 @@ async function renderRunDetail(runId, params) {
             type: 'button',
             className: 'btn btn-sm',
             'aria-pressed': state.density === 'compact' ? 'true' : 'false',
+            'data-focus-key': 'toggle:density',
             onClick: () => {
               state.density = state.density === 'compact' ? 'comfortable' : 'compact';
               syncHash();
@@ -2010,6 +2144,7 @@ async function renderRunDetail(runId, params) {
                 {
                   type: 'button',
                   className: 'sort-btn',
+                  'data-focus-key': `sort:${col.key}`,
                   onClick: () => {
                     if (state.sort === col.key) state.dir = state.dir === 'asc' ? 'desc' : 'asc';
                     else {
@@ -2033,9 +2168,10 @@ async function renderRunDetail(runId, params) {
         h(
           'div',
           { className: 'col-head-stats tabular' },
-          (runModel.status === 'stopped' || (col.planned > col.total && runModel.status !== 'running')) && col.planned > 0
+          (runModel.status === 'stopped' || (col.completedCount < col.planned && runModel.status !== 'running')) && col.planned > 0
             ? h('span', {}, `${col.passed}/${col.total} of ${col.planned} planned `, h('span', { className: 'pill warn' }, 'partial'))
             : h('span', { textContent: `${fmtPct(col.passRate)} (${col.passed}/${col.total})` }),
+          h('span', { textContent: `${col.errors || 0} err` }),
           h('span', { textContent: fmtDuration(col.avgDurationMs) }),
           col.hasTokens
             ? h('span', { textContent: `${fmtTokens(col.totalTokens)} tok` })
@@ -2076,6 +2212,7 @@ async function renderRunDetail(runId, params) {
           {
             type: 'button',
             className: 'sort-btn',
+            'data-focus-key': 'sort:task',
             onClick: () => {
               if (state.sort === 'task') state.dir = state.dir === 'asc' ? 'desc' : 'asc';
               else {
@@ -2120,9 +2257,10 @@ async function renderRunDetail(runId, params) {
           textContent: fmtDuration(Math.max(0, elapsed)),
         });
       } else if (cell.attemptCount > 0) {
-        scoreText = `${cell.passedCount}/${cell.attemptCount}`;
+        const valid = cell.validCount ?? cell.attemptCount;
+        scoreText = `${cell.passedCount}/${valid}`;
         scoreCls =
-          cell.passedCount === cell.attemptCount
+          valid > 0 && cell.passedCount === valid
             ? 'cell-score ok'
             : cell.passedCount === 0
               ? 'cell-score bad'
@@ -2171,6 +2309,7 @@ async function renderRunDetail(runId, params) {
               'div',
               { className: 'cell-metrics tabular' },
               h('span', { textContent: `${cell.testsPassed}/${cell.testsTotal} tests` }),
+              h('span', { textContent: `${cell.envErrorCount || 0} err` }),
               h('span', { textContent: fmtDuration(cell.avgDurationMs) }),
               cell.totalTokens != null
                 ? h('span', { textContent: `${fmtTokens(cell.totalTokens)} tok` })
@@ -2267,9 +2406,10 @@ async function renderRunDetail(runId, params) {
                 );
                 const agentCards = visibleCols.map((col) => {
                   const cell = row.cells[col.key];
+                  const valid = cell ? (cell.validCount ?? cell.attemptCount) : 0;
                   const pillStatus = !cell || !cell.attemptCount
                     ? (cell?.state || 'empty')
-                    : cell.passedCount === cell.attemptCount
+                    : valid > 0 && cell.passedCount === valid
                       ? 'passed'
                       : 'failed';
                   return h(
@@ -2341,7 +2481,7 @@ async function renderRunDetail(runId, params) {
           h('p', { className: 'muted', textContent: matrix.rows.length ? 'No tasks match the active filters.' : 'No tasks in this run.' })
         );
 
-    setChildren(mainEl, runHead, progressStrip, toolbar, chartsStrip, picturesGallery, matrixSection);
+    preserveFocus(mainEl, () => setChildren(mainEl, runHead, progressStrip, toolbar, chartsStrip, picturesGallery, matrixSection));
   };
 
   draw();
@@ -2349,7 +2489,28 @@ async function renderRunDetail(runId, params) {
   // Live SSE & Elapsed timer if running
   if (runModel.status === 'running') {
     es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
-    es.onopen = () => {
+    es.onopen = async () => {
+      // Reconnect/refresh must re-read status: another tab or a restart may have stopped the run.
+      try {
+        const fresh = await apiGet(`/api/runs/${encodeURIComponent(runId)}`);
+        if (token !== routeToken) return;
+        const hydrated = hydrateRun(runId, fresh);
+        if (hydrated.status !== 'running') {
+          runModel = hydrated;
+          updateTitle();
+          if (es) es.close();
+          if (liveTimer) {
+            clearInterval(liveTimer);
+            liveTimer = null;
+          }
+          sseDisconnected = false;
+          draw();
+          return;
+        }
+      } catch {
+        /* keep reduced state */
+      }
+      if (token !== routeToken) return;
       if (sseDisconnected) {
         sseDisconnected = false;
         draw();
@@ -2379,15 +2540,21 @@ async function renderRunDetail(runId, params) {
           if (pre) {
             pre.textContent = lines.join('\n');
             pre.scrollTop = pre.scrollHeight;
-            return;
           }
         }
       }
+      // Output lines must never redraw the matrix (H1).
+      if (ev.type === 'output') return;
 
       if (ev.type === 'run-end' || ev.type === 'run-error') {
         es.close();
+        if (liveTimer) {
+          clearInterval(liveTimer);
+          liveTimer = null;
+        }
         try {
           const finalApi = await apiGet(`/api/runs/${encodeURIComponent(runId)}`);
+          if (token !== routeToken) return;
           runModel = hydrateRun(runId, finalApi);
           updateTitle();
           if (!chartsTouched && runModel.status !== 'running') state.charts = true;
@@ -2395,9 +2562,11 @@ async function renderRunDetail(runId, params) {
           /* keep reduced state */
         }
       }
+      if (token !== routeToken) return;
       draw();
     };
     es.onerror = () => {
+      if (token !== routeToken) return;
       if (runModel.status === 'running') {
         sseDisconnected = true;
         draw();
@@ -2422,15 +2591,17 @@ async function renderRunDetail(runId, params) {
 
 // ---------- Route 4: #/compare?ids=a,b ----------
 
-async function renderComparePage(initialIds) {
+async function renderComparePage(initialIds, token = routeToken) {
   showStateBox('Loading runs to compare…', '');
   let allRuns;
   try {
     allRuns = await apiGet('/api/runs');
   } catch (err) {
+    if (token !== routeToken) return null;
     showStateBox('Unable to load runs', err.message);
-    return;
+    return null;
   }
+  if (token !== routeToken) return null;
 
   let selectedIds = selectCompareIds(initialIds, allRuns);
 
@@ -2446,6 +2617,7 @@ async function renderComparePage(initialIds) {
         return runCache.get(id) || null;
       })
     );
+    if (token !== routeToken) return;
     const loaded = details.filter(Boolean);
 
     const pickerRow = h(
@@ -2461,6 +2633,8 @@ async function renderComparePage(initialIds) {
             { className: 'col-check' },
             h('input', {
               type: 'checkbox',
+              name: 'compareRun',
+              'data-focus-key': `cmp:${r.id}`,
               checked: selectedIds.includes(r.id),
               onChange: (e) => {
                 if (e.target.checked) selectedIds.push(r.id);
@@ -2541,7 +2715,9 @@ async function renderComparePage(initialIds) {
             h(
               'td',
               { className: 'tabular' },
-              h('span', { className: cell.passedCount === cell.attemptCount ? 'ok' : cell.passedCount === 0 ? 'bad' : 'warn' }, `${cell.passedCount}/${cell.attemptCount}`),
+              h('span', { className: cell.passedCount === (cell.validCount ?? cell.attemptCount) ? 'ok' : cell.passedCount === 0 ? 'bad' : 'warn' }, `${cell.passedCount}/${cell.validCount ?? cell.attemptCount}`),
+              ' ',
+              h('span', { className: 'muted', textContent: `${cell.envErrorCount || 0} err` }),
               ' ',
               h('span', { className: 'muted', textContent: fmtDuration(cell.avgDurationMs) }),
               badge && badge.status === 'gained' ? h('span', { className: 'pill ok' }, ' gained') : null,
@@ -2553,14 +2729,16 @@ async function renderComparePage(initialIds) {
       return h('tr', {}, ...cells);
     });
 
-    setChildren(
-      mainEl,
-      head,
-      pickerRow,
-      h(
-        'div',
-        { className: 'table-scroll' },
-        h('table', { className: 'data-table compare-table' }, h('thead', {}, h('tr', {}, ...colHeaders)), h('tbody', {}, ...rows))
+    preserveFocus(mainEl, () =>
+      setChildren(
+        mainEl,
+        head,
+        pickerRow,
+        h(
+          'div',
+          { className: 'table-scroll' },
+          h('table', { className: 'data-table compare-table' }, h('thead', {}, h('tr', {}, ...colHeaders)), h('tbody', {}, ...rows))
+        )
       )
     );
   };
@@ -2570,15 +2748,17 @@ async function renderComparePage(initialIds) {
 
 // ---------- Route 5: #/leaderboard ----------
 
-async function renderLeaderboard() {
+async function renderLeaderboard(token = routeToken) {
   showStateBox('Building leaderboard…', 'Aggregating finished runs across agent, model, and effort configurations.');
   let runs;
   try {
     runs = await apiGet('/api/runs');
   } catch (err) {
+    if (token !== routeToken) return null;
     showStateBox('Unable to load runs', err.message);
-    return;
+    return null;
   }
+  if (token !== routeToken) return null;
 
   const finished = (runs || []).filter((r) => r.status === 'done');
   const details = [];
@@ -2595,6 +2775,7 @@ async function renderLeaderboard() {
     }
   });
   await Promise.all(workers);
+  if (token !== routeToken) return null;
 
   const entries = buildLeaderboard(details);
   let sortKey = 'solveRate';
@@ -2635,6 +2816,7 @@ async function renderLeaderboard() {
           {
             type: 'button',
             className: 'sort-btn',
+            'data-focus-key': `sort:${key}`,
             onClick: () => {
               if (sortKey === key) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
               else {
@@ -2710,37 +2892,39 @@ async function renderLeaderboard() {
       })
     );
 
-    setChildren(
-      mainEl,
-      head,
-      h(
-        'div',
-        { className: 'table-scroll' },
+    preserveFocus(mainEl, () =>
+      setChildren(
+        mainEl,
+        head,
         h(
-          'table',
-          { className: 'data-table' },
+          'div',
+          { className: 'table-scroll' },
           h(
-            'thead',
-            {},
+            'table',
+            { className: 'data-table' },
             h(
-              'tr',
+              'thead',
               {},
-              h('th', { scope: 'col' }, '#'),
-              thSort('Agent', 'name'),
-              h('th', { scope: 'col' }, 'Model'),
-              h('th', { scope: 'col' }, 'Effort'),
-              thSort('Solve Rate', 'solveRate'),
-              thSort('Sample Size', 'attempts'),
-              thSort('Errors', 'errors'),
-              thSort('Median Time', 'medianDurationMs'),
-              h('th', { scope: 'col' }, 'Tokens'),
-              thSort('Cost', 'costPerSolve')
-            )
-          ),
-          tbody
-        )
-      ),
-      h('p', { className: 'muted', textContent: 'Entries under 5 tasks × 3 repeats (15 attempts across 5 tasks) are flagged "low sample" and unranked. Environment/agent errors are excluded from solve rate.' })
+              h(
+                'tr',
+                {},
+                h('th', { scope: 'col' }, '#'),
+                thSort('Agent', 'name'),
+                h('th', { scope: 'col' }, 'Model'),
+                h('th', { scope: 'col' }, 'Effort'),
+                thSort('Solve Rate', 'solveRate'),
+                thSort('Sample Size', 'attempts'),
+                thSort('Errors', 'errors'),
+                thSort('Median Time', 'medianDurationMs'),
+                h('th', { scope: 'col' }, 'Tokens'),
+                thSort('Cost', 'costPerSolve')
+              )
+            ),
+            tbody
+          )
+        ),
+        h('p', { className: 'muted', textContent: 'Entries under 5 tasks × 3 repeats (15 attempts across 5 tasks) are flagged "low sample" and unranked. Environment/agent errors are excluded from solve rate.' })
+      )
     );
   };
 
@@ -2749,11 +2933,13 @@ async function renderLeaderboard() {
 
 // ---------- Router ----------
 
-async function route() {
+async function runRoute(token) {
+  if (token !== routeToken) return;
   if (activeCleanup) {
     activeCleanup();
     activeCleanup = null;
   }
+  closeAllDialogs();
   const parsed = parseHash(window.location.hash);
 
   for (const link of document.querySelectorAll('.topnav a[data-nav]')) {
@@ -2763,24 +2949,57 @@ async function route() {
     else link.removeAttribute('aria-current');
   }
 
+  let cleanup = null;
   if (parsed.route === 'new') {
     document.title = 'New Run — Faultline Bench';
-    activeCleanup = await renderNewRun();
+    cleanup = await renderNewRun(token);
   } else if (parsed.route === 'leaderboard') {
     document.title = 'Leaderboard — Faultline Bench';
-    activeCleanup = await renderLeaderboard();
+    cleanup = await renderLeaderboard(token);
   } else if (parsed.route === 'compare') {
     document.title = 'Compare Runs — Faultline Bench';
-    activeCleanup = await renderComparePage(parsed.ids || []);
+    cleanup = await renderComparePage(parsed.ids || [], token);
   } else if (parsed.route === 'run' && parsed.runId) {
-    activeCleanup = await renderRunDetail(parsed.runId, parsed.params);
+    cleanup = await renderRunDetail(parsed.runId, parsed.params, token);
+  } else if (parsed.route === 'not-found') {
+    document.title = 'Page not found — Faultline Bench';
+    showStateBox(
+      'Page not found',
+      'This link is not a valid Faultline Bench page.',
+      h('a', { href: '#/runs', className: 'btn btn-primary' }, 'Back to Runs')
+    );
   } else {
     document.title = 'Runs — Faultline Bench';
-    activeCleanup = await renderRunsList();
+    cleanup = await renderRunsList(token);
   }
+
+  if (token !== routeToken) {
+    if (typeof cleanup === 'function') cleanup();
+    return;
+  }
+  activeCleanup = typeof cleanup === 'function' ? cleanup : null;
+  mainEl.focus();
+  announce(document.title);
+}
+
+function route() {
+  const token = ++routeToken;
+  routeQueue = routeQueue
+    .then(() => runRoute(token))
+    .catch((err) => {
+      if (token === routeToken) setConnError(err.message || 'Navigation failed');
+    });
+  return routeQueue;
 }
 
 connRetryBtn.addEventListener('click', route);
 window.addEventListener('hashchange', route);
+for (const link of document.querySelectorAll('.skip-link')) {
+  link.addEventListener('click', (e) => {
+    e.preventDefault();
+    mainEl.focus();
+  });
+}
+initDialogTabs();
 initTheme();
 route();
