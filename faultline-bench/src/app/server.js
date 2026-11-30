@@ -5,9 +5,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { openInBrowser } = require('../util');
-const { AGENTS, BUILTIN } = require('../agents');
+const { AGENTS, BUILTIN, detectAgents } = require('../agents');
 const { loadScenarios } = require('../scenarios');
-const { createStore, validRunId, EFFORT_LEVELS } = require('./runs');
+const { createStore, validRunId, EFFORT_LEVELS, readCompleteLines, lineOffset } = require('./runs');
 
 const MAX_BODY = 64 * 1024;
 const MAX_MODEL = 128;
@@ -87,6 +87,19 @@ function inside(root, target) {
   return target === root || target.startsWith(root + path.sep);
 }
 
+const WIN_DEVICE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/;
+
+// Windows folds these into another file or a device; refuse them before realpath sees them.
+function unsafeRelative(relative) {
+  if (!relative || relative.includes('\0')) return true;
+  if (process.platform !== 'win32') return false;
+  if (relative.includes('\\') || relative.includes(':')) return true;
+  for (const part of relative.split('/')) {
+    if (!part || /[. ]$/.test(part) || WIN_DEVICE.test(part.replace(/\..*$/, '').toUpperCase())) return true;
+  }
+  return false;
+}
+
 async function start(options = {}) {
   const dir = path.resolve(options.dir || path.join(process.cwd(), 'faultline-runs'));
   const publicDir = path.resolve(options.publicDir || path.join(__dirname, 'public'));
@@ -100,6 +113,46 @@ async function start(options = {}) {
 
   const agentIds = new Set([...AGENTS, ...BUILTIN].map((a) => a.id));
   const scenarioIds = new Set(loadScenarios().map((s) => s.id));
+
+  const agentRow = (a) => ({
+    id: a.id,
+    name: a.name,
+    version: typeof a.version === 'string' ? a.version : null,
+    builtin: a.builtin === true,
+    supportsEffort: a.effortFlag === true,
+    installed: a.installed !== false,
+  });
+  let agentCache = null;
+  let agentTimer = null;
+  function detectNow() {
+    const detection = detectAgents();
+    const cache = { rows: detection.agents.map(agentRow), probing: true, at: Date.now() };
+    detection.versionReady.then(
+      () => {
+        cache.rows = detection.agents.map(agentRow);
+        cache.probing = false;
+      },
+      () => {
+        cache.probing = false;
+      }
+    );
+    return cache;
+  }
+  // Never make a request wait for a version probe: serve the cache, refresh in the background.
+  function agentRows() {
+    if (!agentCache || (!agentCache.probing && Date.now() - agentCache.at > 60000)) agentCache = detectNow();
+    if (!agentTimer) {
+      agentTimer = setInterval(() => {
+        agentCache = detectNow();
+      }, 60000);
+      if (agentTimer.unref) agentTimer.unref();
+    }
+    return [...agentCache.rows, ...BUILTIN.map(agentRow)];
+  }
+  function installedAgent(id) {
+    const row = agentRows().find((a) => a.id === id);
+    return !!row && row.installed;
+  }
 
   const sameOrigin = (origin) => origin === `http://127.0.0.1:${port}` || origin === `http://localhost:${port}`;
 
@@ -128,6 +181,7 @@ async function start(options = {}) {
     if (!Array.isArray(body.agents) || !body.agents.length) return { error: 'agents must be a non-empty array' };
     for (const id of body.agents) {
       if (typeof id !== 'string' || !agentIds.has(id)) return { error: `Unknown agent "${id}"` };
+      if (!installedAgent(id)) return { error: `Agent "${id}" is not installed` };
     }
     if (!Array.isArray(body.scenarios) || !body.scenarios.length) return { error: 'scenarios must be a non-empty array' };
     for (const id of body.scenarios) {
@@ -189,6 +243,7 @@ async function start(options = {}) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Method not allowed');
     const relative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
     if (!relative || relative.includes('\0')) return fail(res, 404, 'Not found');
+    if (unsafeRelative(relative)) return fail(res, 403, 'Forbidden');
     let root;
     try {
       root = fs.realpathSync(publicDir);
@@ -239,6 +294,7 @@ async function start(options = {}) {
   function serveRunFile(req, res, id, relative) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Method not allowed');
     if (!relative || relative.includes('\0')) return fail(res, 404, 'Not found');
+    if (unsafeRelative(relative)) return fail(res, 403, 'Forbidden');
     let root;
     try {
       root = fs.realpathSync(store.runDir(id));
@@ -285,11 +341,18 @@ async function start(options = {}) {
     });
     if (res.flushHeaders) res.flushHeaders();
     const last = Number(req.headers['last-event-id']);
-    let next = Number.isInteger(last) && last >= 0 ? last + 1 : 0;
+    const startLine = Number.isInteger(last) && last >= 0 ? last + 1 : 0;
+    const file = store.eventsFile(id);
+    let offset = startLine > 0 ? lineOffset(file, startLine) : 0;
+    let lineNo = startLine;
     let closed = false;
     let timer = null;
-    const file = store.eventsFile(id);
-    const client = { end: () => res.end() };
+    const client = {
+      end: () => {
+        res.end();
+        res.destroy();
+      },
+    };
     clients.add(client);
     const done = () => {
       if (closed) return;
@@ -301,27 +364,20 @@ async function start(options = {}) {
     res.on('close', done);
     res.on('error', done);
 
-    const pump = async () => {
+    const pump = () => {
       if (closed) return;
-      let text = '';
-      try {
-        text = await fs.promises.readFile(file, 'utf8');
-      } catch {
-        /* no events yet, or an older run without a file */
-      }
-      const end = text.lastIndexOf('\n');
-      if (end >= 0) {
-        const lines = text.slice(0, end).split('\n');
-        for (let i = next; i < lines.length; i++) {
-          const line = lines[i].replace(/\r$/, '');
-          if (!line) continue;
-          res.write(`id: ${i}\ndata: ${line}\n\n`);
+      const parsed = readCompleteLines(file, offset);
+      if (parsed.offset !== offset) {
+        for (const line of parsed.lines) {
+          const idNo = lineNo;
+          lineNo += 1;
+          if (line) res.write(`id: ${idNo}\ndata: ${line}\n\n`);
         }
-        if (next < lines.length) next = lines.length;
+        offset = parsed.offset;
       }
       if (!closed) timer = setTimeout(pump, 120);
     };
-    pump().catch(done);
+    pump();
   }
 
   function handle(req, res) {
@@ -334,17 +390,7 @@ async function start(options = {}) {
     }
     if (pathname === '/api/agents') {
       if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Method not allowed');
-      return sendJson(
-        res,
-        200,
-        [...AGENTS, ...BUILTIN].map((a) => ({
-          id: a.id,
-          name: a.name,
-          version: null,
-          builtin: a.builtin === true,
-          supportsEffort: a.effortFlag === true,
-        }))
-      );
+      return sendJson(res, 200, agentRows());
     }
     if (pathname === '/api/scenarios') {
       if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Method not allowed');
@@ -464,6 +510,7 @@ async function start(options = {}) {
     token,
     port,
     close() {
+      if (agentTimer) clearInterval(agentTimer);
       for (const client of clients) {
         try {
           client.end();
