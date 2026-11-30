@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
+const { spawn } = require('node:child_process');
 const { start } = require('../src/app/server');
 const { loadScenarios } = require('../src/scenarios');
 
@@ -17,6 +18,7 @@ let publicDir;
 let cliPath;
 let server;
 let symlinkPath = null;
+let originalPath;
 
 function fakeCli() {
   return `'use strict';
@@ -35,7 +37,8 @@ let control = {};
 try {
   control = JSON.parse(fs.readFileSync(path.join(path.dirname(out), '.fake.json'), 'utf8'));
 } catch {}
-const write = (event) => fs.appendFileSync(eventsFile, JSON.stringify(Object.assign({ t: new Date().toISOString() }, event)) + '\\n');
+const event = (fields) => Object.assign({ t: new Date().toISOString() }, fields);
+const write = (fields) => fs.appendFileSync(eventsFile, JSON.stringify(event(fields)) + '\\n');
 const agents = (value('--agents') || 'oracle').split(',');
 const scenarios = (value('--scenarios') || 'demo').split(',');
 const repeat = Number(value('--repeat') || 1);
@@ -51,10 +54,29 @@ write({
 
 if (control.mode === 'stay') {
   setInterval(() => {}, 1000);
+} else if (control.mode === 'graceful') {
+  const grandchild = spawn(process.execPath, ['-e', 'setInterval(function(){}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  fs.writeFileSync(path.join(out, 'pids.json'), JSON.stringify({ child: process.pid, grandchild: grandchild.pid }));
+  process.on('SIGTERM', () => {
+    fs.writeFileSync(path.join(out, 'cleanup.txt'), 'term');
+    try { grandchild.kill('SIGTERM'); } catch {}
+    setTimeout(() => process.exit(0), 50);
+  });
+  setInterval(() => {}, 1000);
 } else if (control.mode === 'tree') {
   const grandchild = spawn(process.execPath, ['-e', 'setInterval(function(){}, 1000)'], { stdio: 'ignore', windowsHide: true });
   fs.writeFileSync(path.join(out, 'pids.json'), JSON.stringify({ child: process.pid, grandchild: grandchild.pid }));
   setInterval(() => {}, 1000);
+} else if (control.mode === 'torn') {
+  const fields = { type: 'attempt-end', agent: agents[0], scenario: scenarios[0], rep: 1, passed: true, category: 'pass', costUsd: 0.02, model: 'caf\\u00e9-1', effort: 'high', finished: 1, total };
+  const buf = Buffer.from(JSON.stringify(event(fields)) + '\\n');
+  const cut = buf.indexOf(Buffer.from([0xc3, 0xa9])) + 1;
+  fs.appendFileSync(eventsFile, buf.subarray(0, cut));
+  setTimeout(() => {
+    fs.appendFileSync(eventsFile, buf.subarray(cut));
+    write({ type: 'run-end', runId: path.basename(out) });
+    process.exit(0);
+  }, control.tornDelayMs || 400);
 } else {
   setTimeout(() => {
     let n = 0;
@@ -64,7 +86,25 @@ if (control.mode === 'stay') {
       const rep = Math.floor(n / (agents.length * scenarios.length)) + 1;
       write({ type: 'attempt-start', agent, scenario, rep });
       write({ type: 'output', agent, scenario, rep, line: 'working' });
-      write({ type: 'attempt-end', agent, scenario, rep, passed: true, category: 'pass', reason: '', durationMs: 10, tests: { passed: 1, total: 1 }, costUsd: 0.01, model: 'fake-1', effort: null, finished: n + 1, total });
+      const category = Array.isArray(control.categories) ? control.categories[n % control.categories.length] : control.category || 'pass';
+      const model = Array.isArray(control.models) ? control.models[n % control.models.length] : control.model !== undefined ? control.model : 'fake-1';
+      const effort = Array.isArray(control.efforts) ? control.efforts[n % control.efforts.length] : control.effort !== undefined ? control.effort : null;
+      write({
+        type: 'attempt-end',
+        agent,
+        scenario,
+        rep,
+        passed: category === 'pass' || category === 'passed',
+        category,
+        reason: '',
+        durationMs: 10,
+        tests: { passed: 1, total: 1 },
+        costUsd: control.noCost ? undefined : control.costUsd != null ? control.costUsd : 0.01,
+        model,
+        effort,
+        finished: n + 1,
+        total
+      });
       n += 1;
       if (n < total) setTimeout(attempt, control.attemptGapMs || 0);
       else setTimeout(() => { write({ type: 'run-end', runId: path.basename(out) }); process.exit(0); }, control.endDelayMs || 0);
@@ -197,6 +237,21 @@ before(async () => {
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(publicDir, { recursive: true });
   fs.writeFileSync(cliPath, fakeCli());
+
+  // A fake `claude` on PATH keeps agent detection deterministic and never runs a real AI CLI.
+  const binDir = path.join(root, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  if (process.platform === 'win32') {
+    fs.writeFileSync(path.join(binDir, 'claude.cmd'), '@echo 1.2.3\r\n');
+  } else {
+    fs.writeFileSync(path.join(binDir, 'claude'), '#!/bin/sh\necho 1.2.3\n', { mode: 0o755 });
+  }
+  originalPath = process.env.PATH;
+  const systemPath =
+    process.platform === 'win32'
+      ? [process.env.SystemRoot && path.join(process.env.SystemRoot, 'System32'), process.env.SystemRoot].filter(Boolean).join(path.delimiter)
+      : '/usr/bin:/bin';
+  process.env.PATH = [binDir, systemPath].filter(Boolean).join(path.delimiter);
   fs.writeFileSync(
     path.join(publicDir, 'index.html'),
     '<!doctype html><html><head><meta name="faultline-token" content="__TOKEN__"></head><body><script src="/app.js"></script></body></html>'
@@ -263,11 +318,110 @@ before(async () => {
     })
   );
 
+  const runningRun = (id, extra) =>
+    fs.writeFileSync(
+      path.join(dataDir, id, 'run.json'),
+      JSON.stringify({
+        id,
+        status: 'running',
+        startedAt: '2024-03-01T00:00:00.000Z',
+        finishedAt: null,
+        name: null,
+        agents: [{ id: 'claude', name: 'Claude Code', model: null, effort: null }],
+        scenarios: [SCENARIO.id],
+        repeat: 1,
+        passed: 0,
+        attempts: 0,
+        finished: 0,
+        total: 1,
+        costUsd: null,
+        errors: 0,
+        ...extra,
+      })
+    );
+  const liveServerRun = path.join(dataDir, 'alive-server-run');
+  fs.mkdirSync(liveServerRun);
+  runningRun('alive-server-run', { serverPid: process.pid });
+  const deadServerRun = path.join(dataDir, 'dead-server-run');
+  fs.mkdirSync(deadServerRun);
+  runningRun('dead-server-run', { serverPid: 999999 });
+
+  const writeReport = (id, report) => {
+    const dir = path.join(dataDir, id);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'results.json'), JSON.stringify({ runId: id, startedAt: '2024-04-01T00:00:00.000Z', finishedAt: '2024-04-01T00:01:00.000Z', ...report }));
+  };
+  writeReport('malformed-report', {
+    config: { repeat: 1 },
+    agents: [null, 42, { id: 7 }, { name: 'no id' }, 'claude', { id: 'codex', model: 5, effort: ['x'] }],
+    scenarios: [null, { id: SCENARIO.id }, 7],
+    attempts: [
+      null,
+      'bad',
+      { agent: 'claude', passed: false, category: 'agent_error' },
+      { agent: 'claude', passed: true, category: 'timeout', usage: { costUsd: 0.5 } },
+      { agent: 'claude', passed: false, category: 'broken_code' },
+      { agent: 'claude', passed: false, category: 'tests_failed' },
+    ],
+  });
+  writeReport('same-model-report', {
+    config: { repeat: 2 },
+    agents: [{ id: 'claude', name: 'Claude Code', model: 'from-agent', effort: 'from-agent' }],
+    scenarios: [{ id: SCENARIO.id }],
+    attempts: [
+      { agent: 'claude', scenario: SCENARIO.id, passed: true, model: 'model-a', effort: 'high', usage: { costUsd: 0.1 } },
+      { agent: 'claude', scenario: SCENARIO.id, passed: true, model: 'model-a', effort: 'high', usage: { costUsd: 0.2 } },
+    ],
+  });
+  writeReport('mixed-model-report', {
+    config: { repeat: 2 },
+    agents: [{ id: 'claude', name: 'Claude Code', model: 'from-agent', effort: 'from-agent' }],
+    scenarios: [{ id: SCENARIO.id }],
+    attempts: [
+      { agent: 'claude', scenario: SCENARIO.id, passed: true, model: 'model-a', effort: 'high' },
+      { agent: 'claude', scenario: SCENARIO.id, passed: false, model: 'model-b', effort: 'low' },
+    ],
+  });
+
+  const dirty = path.join(dataDir, 'dirty-events');
+  fs.mkdirSync(dirty);
+  fs.writeFileSync(
+    path.join(dirty, 'run.json'),
+    JSON.stringify({
+      id: 'dirty-events',
+      status: 'done',
+      startedAt: '2024-05-01T00:00:00.000Z',
+      finishedAt: '2024-05-01T00:01:00.000Z',
+      name: null,
+      agents: [{ id: 'claude', name: 'Claude Code', model: null, effort: null }],
+      scenarios: [SCENARIO.id],
+      repeat: 1,
+      passed: 1,
+      attempts: 1,
+      finished: 1,
+      total: 1,
+      costUsd: 0.01,
+      errors: 0,
+    })
+  );
+  fs.writeFileSync(
+    path.join(dirty, 'events.ndjson'),
+    [
+      JSON.stringify({ t: '2024-05-01T00:00:00.000Z', type: 'run-start', agents: [{ id: 'claude' }], scenarios: [{ id: SCENARIO.id }], repeat: 1, total: 1 }),
+      '',
+      'not json at all',
+      JSON.stringify({ t: '2024-05-01T00:00:01.000Z', type: 'attempt-end', agent: 'claude', scenario: SCENARIO.id, rep: 1, passed: true, category: 'pass', costUsd: 0.01, finished: 1, total: 1 }),
+      JSON.stringify({ t: '2024-05-01T00:00:02.000Z', type: 'attempt-start', agent: 'claude', scenario: SCENARIO.id, rep: 1 }),
+      JSON.stringify({ t: '2024-05-01T00:00:03.000Z', type: 'run-end' }),
+    ].join('\n') + '\n'
+  );
+
   server = await start({ port: 0, dir: dataDir, publicDir, cliPath, open: false });
 });
 
 after(async () => {
   if (server) await server.close();
+  if (originalPath !== undefined) process.env.PATH = originalPath;
   if (root) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -282,9 +436,16 @@ test('serves agents, scenarios and the app shell with CSP and an injected token'
     assert.equal(typeof a.name, 'string');
     assert.equal(typeof a.builtin, 'boolean');
     assert.equal(typeof a.supportsEffort, 'boolean');
+    assert.equal(typeof a.installed, 'boolean');
     assert.ok(a.version === null || typeof a.version === 'string');
   }
+  assert.equal(claude.installed, true);
+  assert.equal(agents.json.find((a) => a.id === 'codex').installed, false);
   assert.equal(agents.json.find((a) => a.id === 'oracle').builtin, true);
+  assert.equal(agents.json.find((a) => a.id === 'oracle').installed, true);
+
+  // Versions arrive from the background probe; the cache picks them up without a blocking GET.
+  await waitFor(async () => (await getJson('/api/agents')).json.find((a) => a.id === 'claude').version === '1.2.3', 'claude version');
 
   const scenarios = await getJson('/api/scenarios');
   assert.equal(scenarios.status, 200);
@@ -527,6 +688,299 @@ test('serves run files with a sandbox CSP and blocks traversal and symlink escap
 
   const apiMissing = await request('/api/runs/nope-123/events');
   assert.equal(apiMissing.status, 404);
+});
+
+test('rejects an agent that is known but not installed', async () => {
+  const res = await postJson('/api/runs', { agents: ['codex'], scenarios: [SCENARIO.id], repeat: 1 });
+  assert.equal(res.status, 400);
+  assert.match(JSON.parse(res.body).error, /not installed/);
+});
+
+test('starts cost at null and counts agent/environment errors', async () => {
+  writeControl({ startDelayMs: 50, endDelayMs: 50, noCost: true, category: 'agent_error' });
+  const created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
+  assert.equal(created.status, 201);
+  const { id } = JSON.parse(created.body);
+
+  const stored = JSON.parse(fs.readFileSync(path.join(dataDir, id, 'run.json'), 'utf8'));
+  assert.equal(stored.serverPid, process.pid);
+  assert.ok(Number.isInteger(stored.pid) && stored.pid > 0);
+
+  const early = (await getJson('/api/runs')).json.find((r) => r.id === id);
+  assert.equal(early.costUsd, null);
+
+  await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.status === 'done', 'no-cost run to finish');
+  const row = (await getJson('/api/runs')).json.find((r) => r.id === id);
+  assert.equal(row.costUsd, null);
+  assert.equal(row.errors, 1);
+  assert.equal(row.passed, 0);
+});
+
+test('takes agent model and effort from attempt-end events, null when attempts differ', async () => {
+  writeControl({ startDelayMs: 0, endDelayMs: 0, models: ['model-a'], efforts: ['high'] });
+  let created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
+  let { id } = JSON.parse(created.body);
+  await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.status === 'done', 'same-model run');
+  let row = (await getJson('/api/runs')).json.find((r) => r.id === id);
+  assert.equal(row.agents[0].model, 'model-a');
+  assert.equal(row.agents[0].effort, 'high');
+
+  writeControl({ startDelayMs: 0, endDelayMs: 0, attemptGapMs: 20, models: ['model-a', 'model-b'], efforts: ['high', 'low'] });
+  created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 2 });
+  ({ id } = JSON.parse(created.body));
+  await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.status === 'done', 'mixed-model run');
+  row = (await getJson('/api/runs')).json.find((r) => r.id === id);
+  assert.equal(row.agents[0].model, null);
+  assert.equal(row.agents[0].effort, null);
+
+  const listed = (await getJson('/api/runs')).json;
+  const same = listed.find((r) => r.id === 'same-model-report');
+  assert.equal(same.agents[0].model, 'model-a');
+  assert.equal(same.agents[0].effort, 'high');
+  const mixed = listed.find((r) => r.id === 'mixed-model-report');
+  assert.equal(mixed.agents[0].model, null);
+  assert.equal(mixed.agents[0].effort, null);
+});
+
+test('tails events incrementally, keeping a torn UTF-8 line until it is complete', async () => {
+  writeControl({ mode: 'torn', tornDelayMs: 600 });
+  const created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
+  const { id } = JSON.parse(created.body);
+  await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.events.some((e) => e.type === 'run-start'), 'run-start event');
+
+  await delay(200);
+  let detail = await getJson(`/api/runs/${id}`);
+  assert.equal(detail.json.attempts, 0, 'a torn line must not be applied');
+
+  await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.status === 'done', 'torn run to finish');
+  detail = await getJson(`/api/runs/${id}`);
+  assert.equal(detail.json.attempts, 1);
+  assert.equal(detail.json.agents[0].model, 'café-1');
+  assert.equal(detail.json.costUsd, 0.02);
+});
+
+test('keeps SSE Last-Event-ID correct across blank and malformed lines', async () => {
+  const all = await collectSse('/api/runs/dirty-events/events', { count: 5 });
+  assert.equal(all.timedOut, false);
+  assert.deepEqual(
+    all.events.map((e) => e.id),
+    [0, 2, 3, 4, 5]
+  );
+  assert.equal(all.events[1].event, null);
+
+  const resumed = await collectSse('/api/runs/dirty-events/events', { count: 3, headers: { 'Last-Event-ID': '2' } });
+  assert.equal(resumed.timedOut, false);
+  assert.deepEqual(
+    resumed.events.map((e) => e.id),
+    [3, 4, 5]
+  );
+});
+
+test('lists runs the CLI creates after the server has started', async () => {
+  const lateDir = path.join(dataDir, 'late-report');
+  fs.mkdirSync(lateDir);
+  fs.writeFileSync(
+    path.join(lateDir, 'results.json'),
+    JSON.stringify({
+      runId: 'late-report',
+      startedAt: '2024-06-01T00:00:00.000Z',
+      finishedAt: '2024-06-01T00:01:00.000Z',
+      config: { repeat: 1 },
+      agents: [{ id: 'claude', name: 'Claude Code' }],
+      scenarios: [{ id: SCENARIO.id }],
+      attempts: [{ agent: 'claude', scenario: SCENARIO.id, passed: true, category: 'passed' }],
+    })
+  );
+
+  const liveDir = path.join(dataDir, 'late-live');
+  fs.mkdirSync(liveDir);
+  fs.writeFileSync(
+    path.join(liveDir, 'events.ndjson'),
+    [
+      JSON.stringify({ t: '2024-06-02T00:00:00.000Z', type: 'run-start', agents: [{ id: 'claude', name: 'Claude Code' }], scenarios: [{ id: SCENARIO.id }], repeat: 1, total: 1 }),
+      JSON.stringify({ t: '2024-06-02T00:00:01.000Z', type: 'attempt-end', agent: 'claude', scenario: SCENARIO.id, rep: 1, passed: true, category: 'passed', costUsd: 0.03, model: 'late-model', finished: 1, total: 1 }),
+      JSON.stringify({ t: '2024-06-02T00:00:02.000Z', type: 'run-end' }),
+    ].join('\n') + '\n'
+  );
+
+  const listed = (await getJson('/api/runs')).json;
+  const report = listed.find((r) => r.id === 'late-report');
+  assert.ok(report);
+  assert.equal(report.status, 'done');
+  assert.equal(report.costUsd, null);
+
+  const live = listed.find((r) => r.id === 'late-live');
+  assert.ok(live);
+  assert.equal(live.status, 'done');
+  assert.equal(live.agents[0].model, 'late-model');
+  assert.equal(live.costUsd, 0.03);
+
+  const detail = await getJson('/api/runs/late-live');
+  assert.equal(detail.status, 200);
+  assert.equal(detail.json.status, 'done');
+});
+
+test('only marks a running run stopped at startup when its server process is gone', async () => {
+  const listed = (await getJson('/api/runs')).json;
+  const alive = listed.find((r) => r.id === 'alive-server-run');
+  const dead = listed.find((r) => r.id === 'dead-server-run');
+  assert.ok(alive);
+  assert.ok(dead);
+  assert.equal(alive.status, 'running');
+  assert.equal(dead.status, 'stopped');
+});
+
+test('a late run-end does not turn a stopping run back into done', async () => {
+  writeControl({ mode: 'stay' });
+  const created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
+  const { id } = JSON.parse(created.body);
+  await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.status === 'running', 'run to start');
+
+  const stopped = await postJson(`/api/runs/${id}/stop`, {});
+  assert.equal(stopped.status, 200);
+  fs.appendFileSync(path.join(dataDir, id, 'events.ndjson'), JSON.stringify({ type: 'run-end' }) + '\n');
+
+  let detail = await getJson(`/api/runs/${id}`);
+  assert.equal(detail.json.status, 'stopped');
+  await delay(300);
+  detail = await getJson(`/api/runs/${id}`);
+  assert.equal(detail.json.status, 'stopped');
+});
+
+test(
+  'stop sends SIGTERM first on POSIX so the CLI cleanup handler runs',
+  { skip: process.platform === 'win32' ? 'Windows has no POSIX signal groups; taskkill /T /F covers the tree' : false },
+  async () => {
+    writeControl({ mode: 'graceful' });
+    const created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
+    const { id } = JSON.parse(created.body);
+    const pidsFile = path.join(dataDir, id, 'pids.json');
+    await waitFor(() => fs.existsSync(pidsFile), 'graceful child pids');
+    const pids = JSON.parse(fs.readFileSync(pidsFile, 'utf8'));
+
+    const stopped = await postJson(`/api/runs/${id}/stop`, {});
+    assert.equal(stopped.status, 200);
+    await waitFor(() => fs.existsSync(path.join(dataDir, id, 'cleanup.txt')), 'SIGTERM cleanup handler');
+    await waitFor(() => !alive(pids.child) && !alive(pids.grandchild), 'graceful process tree to die', 15000);
+    const detail = await getJson(`/api/runs/${id}`);
+    assert.equal(detail.json.status, 'stopped');
+  }
+);
+
+test(
+  'Ctrl+C exits promptly while an SSE connection is open',
+  { skip: process.platform === 'win32' ? 'Windows cannot deliver SIGINT to a child process handler' : false },
+  async () => {
+    const appDir = path.join(root, 'sigint-app');
+    const runDir = path.join(appDir, 'sse-run');
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, 'run.json'),
+      JSON.stringify({
+        id: 'sse-run',
+        status: 'done',
+        startedAt: '2024-07-01T00:00:00.000Z',
+        finishedAt: '2024-07-01T00:01:00.000Z',
+        name: null,
+        agents: [{ id: 'claude', name: 'Claude Code', model: null, effort: null }],
+        scenarios: [SCENARIO.id],
+        repeat: 1,
+        passed: 1,
+        attempts: 1,
+        finished: 1,
+        total: 1,
+        costUsd: 0.01,
+        errors: 0,
+      })
+    );
+    fs.writeFileSync(
+      path.join(runDir, 'events.ndjson'),
+      JSON.stringify({ t: '2024-07-01T00:00:00.000Z', type: 'run-start', agents: [{ id: 'claude' }], scenarios: [{ id: SCENARIO.id }], repeat: 1, total: 1 }) + '\n'
+    );
+
+    const child = spawn(process.execPath, [path.join(__dirname, '..', 'bin', 'faultline.js'), 'app', '--dir', appDir, '--no-open', '--port', '0'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let output = '';
+    let sseReq = null;
+    try {
+      const appUrl = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`app URL not printed: ${output}`)), 8000);
+        child.stdout.on('data', (chunk) => {
+          output += chunk.toString('utf8');
+          const match = output.match(/App\s+(http:\/\/127\.0\.0\.1:\d+)/);
+          if (match) {
+            clearTimeout(timer);
+            resolve(match[1]);
+          }
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`app exited early (${code}): ${output}`));
+        });
+      });
+
+      sseReq = http.get(new URL(`${appUrl}/api/runs/sse-run/events`), (res) => {
+        res.on('data', () => {});
+        res.on('error', () => {});
+      });
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('SSE headers did not arrive')), 5000);
+        sseReq.once('response', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        sseReq.once('error', reject);
+      });
+
+      const started = Date.now();
+      child.kill('SIGINT');
+      const code = await new Promise((resolve) => child.once('exit', resolve));
+      assert.equal(code, 0);
+      assert.ok(Date.now() - started < 5000, 'app did not exit promptly');
+    } finally {
+      if (sseReq) sseReq.destroy();
+      if (child.exitCode === null) child.kill('SIGKILL');
+    }
+  }
+);
+
+test('blocks Windows path tricks in static and run file routes', async () => {
+  const tricks = [
+    '/api/runs/older-run/files/..%5c..%5csecret.txt',
+    '/api/runs/older-run/files/C:%5cWindows%5cwin.ini',
+    '/api/runs/older-run/files/evil.html:secret',
+    '/api/runs/older-run/files/evil.html.',
+    '/api/runs/older-run/files/CON',
+    '/api/runs/older-run/files/NUL',
+    '/api/runs/older-run/files/COM1.txt',
+    '/%2e%2e%2f%2e%2e%2fsecret.txt',
+    '/..%5c..%5csecret.txt',
+    '/C:%5cWindows%5cwin.ini',
+    '/app.js:secret',
+    '/app.js.',
+    '/CON',
+  ];
+  for (const pathname of tricks) {
+    const res = await request(pathname);
+    assert.ok(res.status === 403 || res.status === 404, `${pathname} returned ${res.status}`);
+    assert.ok(!res.body.includes('TOP SECRET'), `${pathname} leaked a file`);
+  }
+});
+
+test('a malformed results.json does not crash startup and keeps the valid agents', async () => {
+  const listed = await getJson('/api/runs');
+  assert.equal(listed.status, 200);
+  const row = listed.json.find((r) => r.id === 'malformed-report');
+  assert.ok(row);
+  assert.deepEqual(
+    row.agents.map((a) => a.id),
+    ['claude', 'codex']
+  );
+  assert.equal(row.agents[1].model, null);
+  assert.equal(row.errors, 3);
+  assert.ok(Math.abs(row.costUsd - 0.5) < 1e-9);
 });
 
 test('close() stops the active run and persists it as stopped', async () => {
