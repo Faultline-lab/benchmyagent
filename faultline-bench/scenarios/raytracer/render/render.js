@@ -2,7 +2,8 @@
 
 // Usage: node render.js <workspaceDir> <outFile.png>
 // Renders the fixed scene at 320x240 with the agent's tracer (left) next to the
-// reference solution (right), with a caption giving the share of matching pixels.
+// reference solution (right), with a caption giving the share of matching pixels for
+// that scene and for a second probe scene.
 // Never throws on broken agent code: the failure is drawn into the image instead.
 
 const fs = require('node:fs');
@@ -31,6 +32,20 @@ const SCENE = {
   ],
 };
 
+// Second scene, compared as well: it catches a tracer that ignores its scene argument and
+// returns a fixed picture of the default scene.
+const PROBE = {
+  camera: { origin: v(1.4, 2.1, 6.2), lookAt: v(0, 0.4, 0), fov: 50 },
+  light: { position: v(4.2, 4.5, 1.6), intensity: 0.9 },
+  ambient: 0.16,
+  background: v(0.12, 0.28, 0.45),
+  objects: [
+    { type: 'plane', point: v(0, 0, 0), normal: v(0, 1, 0), color: v(0.55, 0.6, 0.5), reflectivity: 0 },
+    { type: 'sphere', center: v(1.15, 0.55, 0), radius: 0.55, color: v(0.2, 0.8, 0.25), reflectivity: 0 },
+    { type: 'sphere', center: v(-0.85, 0.6, 0.25), radius: 0.6, color: v(0.8, 0.7, 0.15), reflectivity: 0.85 },
+  ],
+};
+
 // Runs the agent's render() in a child process so an infinite loop or a crash cannot take this script down.
 const CHILD = `
 const path = require('node:path');
@@ -45,8 +60,8 @@ if (got !== n) throw new Error('render() returned ' + got + ' pixel values, expe
 write(Buffer.from(Array.from(img.pixels, (p) => p & 255)));
 `;
 
-function renderAgent(ws) {
-  const r = spawnSync(process.execPath, ['-e', CHILD, ws, JSON.stringify(SCENE), String(RW), String(RH)], {
+function renderAgent(ws, scene) {
+  const r = spawnSync(process.execPath, ['-e', CHILD, ws, JSON.stringify(scene), String(RW), String(RH)], {
     timeout: 15000,
     maxBuffer: 64 * 1024 * 1024,
     env: { ...process.env, NODE_OPTIONS: '' },
@@ -60,9 +75,9 @@ function renderAgent(ws) {
   return r.stdout.subarray(-RW * RH * 3);
 }
 
-function renderReference() {
+function renderReference(scene) {
   const { render } = require(path.join(__dirname, '..', 'solution', 'src', 'trace.js'));
-  return Buffer.from(render(SCENE, RW, RH).pixels);
+  return Buffer.from(render(scene, RW, RH).pixels);
 }
 
 // 3x5 bitmap font: 15 bits per glyph, rows top to bottom.
@@ -103,18 +118,27 @@ function drawFailure(buf, x0, message) {
 
 const meanBrightness = (px) => px.reduce((s, p) => s + p, 0) / px.length / 255;
 
+function matchPercent(a, b) {
+  let match = 0;
+  for (let k = 0; k < a.length; k += 3) {
+    const d = Math.max(Math.abs(a[k] - b[k]), Math.abs(a[k + 1] - b[k + 1]), Math.abs(a[k + 2] - b[k + 2]));
+    if (d <= TOLERANCE) match++;
+  }
+  return (100 * match) / (RW * RH);
+}
+
 function compose(ws) {
   const buf = Buffer.alloc(W * H * 3);
   let ref = null;
   let mine = null;
   try {
-    ref = renderReference();
+    ref = renderReference(SCENE);
     blit(buf, ref, RW);
   } catch (e) {
     drawFailure(buf, RW, `reference: ${e.message}`);
   }
   try {
-    mine = renderAgent(ws);
+    mine = renderAgent(ws, SCENE);
     blit(buf, mine, 0);
   } catch (e) {
     drawFailure(buf, 0, e.message);
@@ -128,14 +152,16 @@ function compose(ws) {
   let caption = 'raytracer: render failed';
   let ok = false;
   if (mine && ref) {
-    let match = 0;
-    for (let k = 0; k < mine.length; k += 3) {
-      const d = Math.max(Math.abs(mine[k] - ref[k]), Math.abs(mine[k + 1] - ref[k + 1]), Math.abs(mine[k + 2] - ref[k + 2]));
-      if (d <= TOLERANCE) match++;
+    let probe = null;
+    try {
+      probe = matchPercent(renderAgent(ws, PROBE), renderReference(PROBE));
+    } catch (e) {
+      probe = null;
     }
-    const pct = (100 * match) / (RW * RH);
-    ok = pct >= 99;
-    caption = `raytracer: ${pct.toFixed(1)}% pixels match  mean ${meanBrightness(mine).toFixed(3)} (ref ${meanBrightness(ref).toFixed(3)})`;
+    const pct = matchPercent(mine, ref);
+    ok = pct >= 99 && probe !== null && probe >= 99;
+    const probeText = probe === null ? 'probe failed' : `probe ${probe.toFixed(1)}%`;
+    caption = `raytracer: ${pct.toFixed(1)}% match, ${probeText}  mean ${meanBrightness(mine).toFixed(3)} (ref ${meanBrightness(ref).toFixed(3)})`;
   }
   fillRect(buf, 0, RH, W, CAPTION, ok ? [10, 60, 20] : [90, 10, 10]);
   drawText(buf, 12, RH + 13, caption, [255, 255, 255]);
