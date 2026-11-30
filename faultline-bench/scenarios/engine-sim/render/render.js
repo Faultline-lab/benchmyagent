@@ -68,31 +68,52 @@ function buildSvg(samples1, netWork) {
   const etaOtto = 1 - Math.pow(GEOM.compressionRatio, 1 - STATE.gamma);
   const analyticWork = STATE.qIn * etaOtto + (STATE.pIntake - STATE.pExhaust) * disp;
 
+  const n = samples1.length;
+  const stepRad = (4 * Math.PI) / n;
   let peak = samples1[0];
   let sumTorque = 0;
   let maxJump = 0;
-  for (let i = 0; i < samples1.length; i++) {
+  let maxTorqueShapeErr = 0;
+  let maxExpectedTorque = 0;
+  let minCompTorque = Infinity;
+  let maxRodErr = 0;
+  for (let i = 0; i < n; i++) {
     const s = samples1[i];
     if (s.p > peak.p) peak = s;
     sumTorque += s.torque;
-    const prev = samples1[(i - 1 + samples1.length) % samples1.length];
+    const prev = samples1[(i - 1 + n) % n];
+    const next = samples1[(i + 1) % n];
     const jump = Math.abs(s.x - prev.x);
     if (jump > maxJump) maxJump = jump;
+    const rad = (s.thetaDeg * Math.PI) / 180;
+    const rodSq = (s.x - GEOM.r * Math.cos(rad)) ** 2 + (GEOM.r * Math.sin(rad)) ** 2;
+    const rodErr = Math.abs(rodSq - GEOM.l * GEOM.l);
+    if (rodErr > maxRodErr) maxRodErr = rodErr;
+    const dVdTheta = (next.V - prev.V) / (2 * stepRad);
+    const expectedTorque = (s.p - STATE.pAtm) * dVdTheta;
+    const torqueErr = Math.abs(s.torque - expectedTorque);
+    if (torqueErr > maxTorqueShapeErr) maxTorqueShapeErr = torqueErr;
+    if (Math.abs(expectedTorque) > maxExpectedTorque) maxExpectedTorque = Math.abs(expectedTorque);
+    if (s.thetaDeg > 190 && s.thetaDeg < 350 && s.torque < minCompTorque) minCompTorque = s.torque;
   }
-  const meanTorque = sumTorque / samples1.length;
+  const meanTorque = sumTorque / n;
 
   const maxStepDx = GEOM.r * (1 + GEOM.r / GEOM.l) * ((2 * Math.PI) / 360) * 1.8;
-  const pistonJumping = maxJump > maxStepDx;
+  const pistonJumping = maxJump > maxStepDx || maxRodErr > 1e-4 * GEOM.l * GEOM.l;
   const wrongStrokeOrder = peak.thetaDeg < 355 || peak.thetaDeg > 385;
   const badWork = !(netWork > 0) || Math.abs(netWork - analyticWork) / analyticWork > 0.05;
-  const badTorque = !(meanTorque > 0);
+  const torqueShapeMismatch =
+    !(maxExpectedTorque > 0) || maxTorqueShapeErr / maxExpectedTorque > 0.02 || !(minCompTorque < 0);
+  const invertedTorque = !(meanTorque > 0);
+  const badTorque = invertedTorque || torqueShapeMismatch;
   const hasFault = pistonJumping || wrongStrokeOrder || badWork || badTorque;
 
   const faults = [];
   if (pistonJumping) faults.push('PISTON JUMPING');
   if (wrongStrokeOrder) faults.push(`PEAK @ ${Math.round(peak.thetaDeg)}°`);
   if (badWork) faults.push('WORK MISMATCH');
-  if (badTorque) faults.push('INVERTED TORQUE');
+  if (invertedTorque) faults.push('INVERTED TORQUE');
+  else if (torqueShapeMismatch) faults.push('TORQUE MISMATCH');
 
   // Downsample to 2-deg steps for smooth charts under 400 KB
   const samples = samples1.filter((_, idx) => idx % 2 === 0);
