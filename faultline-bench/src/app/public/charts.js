@@ -45,20 +45,27 @@ export function renderPassRateChart(columns) {
   }
 
   const rowH = 34;
-  const W = 520;
+  const W = 540;
   const padL = 148;
-  const padR = 110;
+  const padR = 132;
   const padT = 10;
   const padB = 22;
   const H = padT + active.length * rowH + padB;
   const plotW = W - padL - padR;
   const X = (r) => padL + r * plotW;
 
+  const summaries = active.map((col) => {
+    const rate = col.passRate ?? 0;
+    const ci = col.ci || [rate, rate];
+    const errs = col.errors || 0;
+    return `${col.agentName} (${col.modelLabel}): ${fmtPct(rate)} (${col.passed}/${col.total}, ${errs} errors), 95% CI ${fmtPct(ci[0])}–${fmtPct(ci[1])}`;
+  });
+
   const svg = svgEl('svg', {
     class: 'chart-svg',
     viewBox: `0 0 ${W} ${H}`,
     role: 'img',
-    'aria-label': 'Pass rate with 95 percent confidence intervals per column',
+    'aria-label': `Pass rate with 95 percent confidence intervals: ${summaries.join('; ')}`,
   });
 
   for (const tick of [0, 0.25, 0.5, 0.75, 1]) {
@@ -71,14 +78,9 @@ export function renderPassRateChart(columns) {
     const cy = padT + i * rowH + rowH / 2;
     const rate = col.passRate ?? 0;
     const ci = col.ci || [rate, rate];
+    const errs = col.errors || 0;
     const g = svgEl('g', { class: 'svg-row' });
-    g.append(
-      svgEl(
-        'title',
-        {},
-        `${col.agentName} (${col.modelLabel}): ${fmtPct(rate)} (${col.passed}/${col.total}), 95% CI ${fmtPct(ci[0])}–${fmtPct(ci[1])}`
-      )
-    );
+    g.append(svgEl('title', {}, summaries[i]));
     const rawLabel = col.model ? `${col.agentName} · ${col.model}` : col.agentName;
     const labelText = rawLabel.length > 21 ? `${rawLabel.slice(0, 20)}…` : rawLabel;
     g.append(svgEl('text', { class: 'svg-label', x: padL - 8, y: cy + 4, 'text-anchor': 'end' }, labelText));
@@ -98,13 +100,16 @@ export function renderPassRateChart(columns) {
       svgEl(
         'text',
         { class: 'svg-val', x: padL + plotW + 8, y: cy + 4 },
-        `${fmtPct(rate)} (${col.passed}/${col.total})`
+        `${fmtPct(rate)} (${col.passed}/${col.total}, ${errs} err)`
       )
     );
     svg.append(g);
   });
 
-  wrap.append(svg);
+  const scroll = document.createElement('div');
+  scroll.className = 'chart-scroll';
+  scroll.append(svg);
+  wrap.append(scroll);
   return wrap;
 }
 
@@ -143,11 +148,18 @@ export function renderTimeDistChart(columns) {
   const plotW = W - padL - padR;
   const X = (ms) => padL + (ms / maxMs) * plotW;
 
+  const summaries = active.map((col) => {
+    const min = Math.min(...col.durations);
+    const max = Math.max(...col.durations);
+    const med = col.medianDurationMs ?? min;
+    return `${col.agentName}: median ${fmtDuration(med)}, min ${fmtDuration(min)}, max ${fmtDuration(max)} (${col.durations.length} attempts)`;
+  });
+
   const svg = svgEl('svg', {
     class: 'chart-svg',
     viewBox: `0 0 ${W} ${H}`,
     role: 'img',
-    'aria-label': 'Attempt duration distribution per column',
+    'aria-label': `Attempt duration distribution: ${summaries.join('; ')}`,
   });
 
   for (let i = 0; i <= 4; i++) {
@@ -163,13 +175,7 @@ export function renderTimeDistChart(columns) {
     const max = Math.max(...col.durations);
     const med = col.medianDurationMs ?? min;
     const g = svgEl('g', { class: 'svg-row' });
-    g.append(
-      svgEl(
-        'title',
-        {},
-        `${col.agentName}: median ${fmtDuration(med)}, min ${fmtDuration(min)}, max ${fmtDuration(max)} (${col.durations.length} attempts)`
-      )
-    );
+    g.append(svgEl('title', {}, summaries[i]));
     const rawLabel = col.model ? `${col.agentName} · ${col.model}` : col.agentName;
     const labelText = rawLabel.length > 21 ? `${rawLabel.slice(0, 20)}…` : rawLabel;
     g.append(svgEl('text', { class: 'svg-label', x: padL - 8, y: cy + 4, 'text-anchor': 'end' }, labelText));
@@ -183,7 +189,10 @@ export function renderTimeDistChart(columns) {
     svg.append(g);
   });
 
-  wrap.append(svg);
+  const scroll = document.createElement('div');
+  scroll.className = 'chart-scroll';
+  scroll.append(svg);
+  wrap.append(scroll);
   return wrap;
 }
 
@@ -227,7 +236,9 @@ export function renderHeadToHeadChart(matrix, colAKey, colBKey, onSelectCols) {
     lbl.textContent = labelTxt;
     const sel = document.createElement('select');
     sel.id = id;
+    sel.name = id;
     sel.className = 'compact-select';
+    sel.setAttribute('data-focus-key', `chart:${id}`);
     sel.setAttribute('aria-label', labelTxt);
     for (const c of cols) {
       const opt = document.createElement('option');
@@ -259,12 +270,14 @@ export function renderHeadToHeadChart(matrix, colAKey, colBKey, onSelectCols) {
     const ca = row.cells[keyA];
     const cb = row.cells[keyB];
     if (!ca || !cb || ca.avgDurationMs == null || cb.avgDurationMs == null) continue;
+    const aValid = ca.validCount ?? ca.attemptCount ?? 0;
+    const bValid = cb.validCount ?? cb.attemptCount ?? 0;
     points.push({
       title: row.scenario.title || row.scenario.id,
       x: ca.avgDurationMs,
       y: cb.avgDurationMs,
-      aPass: (ca.passRate ?? 0) >= 0.5,
-      bPass: (cb.passRate ?? 0) >= 0.5,
+      aPass: aValid > 0 && ca.passedCount === aValid,
+      bPass: bValid > 0 && cb.passedCount === bValid,
       aRate: ca.passRate,
       bRate: cb.passRate,
     });
@@ -279,19 +292,23 @@ export function renderHeadToHeadChart(matrix, colAKey, colBKey, onSelectCols) {
   }
 
   const maxVal = niceMax(Math.max(...points.flatMap((p) => [p.x, p.y])));
-  const W = 420;
-  const H = 220;
-  const m = { l: 54, r: 16, t: 12, b: 36 };
+  const W = 430;
+  const H = 230;
+  const m = { l: 66, r: 16, t: 12, b: 36 };
   const plotW = W - m.l - m.r;
   const plotH = H - m.t - m.b;
   const X = (v) => m.l + (v / maxVal) * plotW;
   const Y = (v) => m.t + (1 - v / maxVal) * plotH;
 
+  const pointSummaries = points.map(
+    (p) => `${p.title}: ${colA.agentName} ${fmtPct(p.aRate)} in ${fmtDuration(p.x)}, ${colB.agentName} ${fmtPct(p.bRate)} in ${fmtDuration(p.y)}`
+  );
+
   const svg = svgEl('svg', {
     class: 'chart-svg',
     viewBox: `0 0 ${W} ${H}`,
     role: 'img',
-    'aria-label': `Duration scatter comparing ${colA.agentName} and ${colB.agentName}`,
+    'aria-label': `Duration scatter comparing ${colA.agentName} and ${colB.agentName}: ${pointSummaries.join('; ')}`,
   });
 
   // Grid + diagonal parity line
@@ -304,8 +321,17 @@ export function renderHeadToHeadChart(matrix, colAKey, colBKey, onSelectCols) {
   }
   svg.append(svgEl('line', { class: 'svg-diag', x1: X(0), y1: Y(0), x2: X(maxVal), y2: Y(maxVal) }));
   svg.append(svgEl('text', { class: 'svg-tick', x: (m.l + W - m.r) / 2, y: H - 4, 'text-anchor': 'middle' }, `${colA.agentName} time`));
+  const yMid = (m.t + H - m.b) / 2;
+  svg.append(
+    svgEl(
+      'text',
+      { class: 'svg-tick', x: 12, y: yMid, 'text-anchor': 'middle', transform: `rotate(-90 12 ${yMid})` },
+      `${colB.agentName} time`
+    )
+  );
 
-  for (const p of points) {
+  for (let idx = 0; idx < points.length; idx++) {
+    const p = points[idx];
     const cls = p.aPass && p.bPass ? 'svg-dot ok' : !p.aPass && !p.bPass ? 'svg-dot bad' : 'svg-dot warn';
     const g = svgEl('g');
     g.append(
@@ -319,6 +345,26 @@ export function renderHeadToHeadChart(matrix, colAKey, colBKey, onSelectCols) {
     svg.append(g);
   }
 
-  wrap.append(svg);
+  const scroll = document.createElement('div');
+  scroll.className = 'chart-scroll';
+  scroll.append(svg);
+  wrap.append(scroll);
+
+  const legend = document.createElement('div');
+  legend.className = 'chart-legend';
+  for (const [dotCls, label] of [
+    ['ok', 'Both passed all'],
+    ['warn', 'One passed all'],
+    ['bad', 'Neither passed all'],
+  ]) {
+    const item = document.createElement('span');
+    item.className = 'chart-legend-item';
+    const dot = document.createElement('span');
+    dot.className = `legend-dot ${dotCls}`;
+    dot.setAttribute('aria-hidden', 'true');
+    item.append(dot, document.createTextNode(label));
+    legend.append(item);
+  }
+  wrap.append(legend);
   return wrap;
 }
