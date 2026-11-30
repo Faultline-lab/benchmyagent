@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { run, runSync, which, rmrf, killAll } = require('./util');
 const { PROMPT, runBuiltin, configDefaults } = require('./agents');
 const { detectWebLookup } = require('./websearch');
@@ -68,27 +69,140 @@ function parseTap(out) {
   return { total: total || 0, passed: passed || 0, failed: failed || 0, failures: failures.slice(0, 20), ran: total !== null };
 }
 
-/** Copies hidden tests into the workspace and runs them with node --test. */
+/** The hidden files are trusted, so a static count is enough to notice a suite that never loaded. */
+function expectedTests(dir, files) {
+  const tests = [];
+  // `test('name', ...)` and the one-liner `require('node:test')('name', ...)`.
+  const direct = /(?:^|[^.\w$])(?:test|it)\s*\(\s*(['"`])((?:\\.|(?!\1)[\s\S])*)\1/g;
+  const required = /require\(\s*(['"`])node:test\1\s*\)\s*\(\s*(['"`])((?:\\.|(?!\2)[\s\S])*)\2/g;
+  for (const file of files) {
+    const source = fs.readFileSync(path.join(dir, file), 'utf8');
+    for (const match of source.matchAll(direct)) tests.push({ file, name: unquote(match[2], match[1]) });
+    for (const match of source.matchAll(required)) tests.push({ file, name: unquote(match[3], match[2]) });
+  }
+  return tests;
+}
+
+function unquote(raw, quote) {
+  let out = raw.replace(/\\([\\'"`])/g, '$1');
+  if (quote === '"') {
+    try {
+      out = JSON.parse(`"${raw}"`);
+    } catch {
+      /* keep the escaped form */
+    }
+  }
+  return out.replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t');
+}
+
+/** Reads the last report line signed with this run's nonce. */
+function signedReport(file, nonce) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+  const lines = text.split(/\r?\n/).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const report = JSON.parse(lines[i]);
+      if (report && report.nonce === nonce && Array.isArray(report.tests)) return report;
+    } catch {
+      /* a forger's line, or a partial write */
+    }
+  }
+  return null;
+}
+
+/**
+ * Copies hidden tests into the workspace and runs them with node --test.
+ * The pass/fail answer comes from a custom reporter that writes a nonce-signed JSON
+ * report to a private file. stdout is kept only for humans: the child can print TAP,
+ * override stdout.write or exit 0, and none of it changes the report.
+ */
 async function grade(scenario, workspace) {
   const hiddenSrc = path.join(scenario.dir, 'hidden');
   const hiddenDst = path.join(workspace, HIDDEN_DIR);
   rmrf(hiddenDst);
   fs.cpSync(hiddenSrc, hiddenDst, { recursive: true });
-  const files = fs
-    .readdirSync(hiddenDst)
-    .filter((f) => /\.test\.(c?js|mjs)$/.test(f))
-    .map((f) => path.join(HIDDEN_DIR, f));
-  const r = await run(process.execPath, ['--test', '--test-reporter=tap', ...files], {
-    cwd: workspace,
-    timeoutMs: 120000,
-    raw: true,
-    // NODE_TEST_CONTEXT: when Faultline itself runs under node --test, the child would switch to the parent's
-    // protocol and print no TAP, so grading would see zero tests.
-    env: gradeEnv(),
-  });
-  const tap = parseTap(r.stdout);
-  rmrf(hiddenDst);
-  return { ...tap, timedOut: r.timedOut, output: (r.stdout + r.stderr).slice(-20000) };
+  const hiddenFiles = fs.readdirSync(hiddenDst).filter((f) => /\.test\.(c?js|mjs)$/.test(f));
+  const files = hiddenFiles.map((f) => path.join(HIDDEN_DIR, f));
+  const expected = expectedTests(hiddenSrc, hiddenFiles);
+  const guard = path.join(__dirname, 'grade-guard.js');
+  const nonce = crypto.randomBytes(24).toString('hex');
+  const privateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grade-'));
+  const reportFile = path.join(privateDir, 'report.json');
+  let r;
+  let report;
+  try {
+    r = await run(
+      process.execPath,
+      [
+        '--test',
+        // Humans get the TAP transcript; the score uses only the signed report below.
+        '--test-reporter=tap',
+        '--test-reporter-destination=stdout',
+        // Reporter specifiers are ESM imports; Windows absolute paths need file:// URLs.
+        `--test-reporter=${pathToFileURL(guard).href}`,
+        `--test-reporter-destination=${reportFile}`,
+        '--require',
+        guard,
+        ...files,
+      ],
+      {
+        cwd: workspace,
+        timeoutMs: 120000,
+        raw: true,
+        // NODE_TEST_CONTEXT: when Faultline itself runs under node --test, the child would switch to the parent's
+        // protocol and print no TAP, so grading would see zero tests.
+        env: { ...gradeEnv(), FAULTLINE_GRADE_NONCE: nonce },
+      }
+    );
+    report = signedReport(reportFile, nonce);
+  } finally {
+    rmrf(privateDir);
+    rmrf(hiddenDst);
+  }
+
+  const total = expected.length;
+  const names = new Set(expected.map((t) => t.name));
+  const integrity = [];
+  if (names.size !== expected.length) integrity.push('hidden suite has duplicate test names');
+  if (!report) integrity.push('no signed test report');
+  if (r && r.timedOut) integrity.push('grader timed out');
+  if (r && r.code !== 0 && report && expected.length > 0) {
+    const failed = report.tests.filter((t) => !t.ok || t.skip).length;
+    if (failed === 0) integrity.push(`test process exited ${r.code} without a failing test`);
+  }
+
+  let passed = 0;
+  const failures = [];
+  if (report) {
+    const seen = new Map();
+    for (const test of report.tests) {
+      if (!names.has(test.name)) continue; // the per-file node:test event, or agent-added noise
+      seen.set(test.name, (seen.get(test.name) || 0) + 1);
+      if (test.ok && !test.skip) passed++;
+      else failures.push(test.name);
+    }
+    for (const name of names) {
+      const count = seen.get(name) || 0;
+      if (count !== 1) failures.push(`${name} (${count === 0 ? 'did not run' : 'ran ' + count + ' times'})`);
+    }
+  }
+  if (integrity.length) failures.push(...integrity);
+  const failed = Math.max(total - passed, failures.length ? 1 : 0);
+  const output = `${r ? r.stdout + r.stderr : ''}${integrity.length ? `\n[faultline] ${integrity.join('; ')}\n` : ''}`;
+  return {
+    total,
+    passed: Math.min(passed, total),
+    failed,
+    failures: [...new Set(failures)].slice(0, 20),
+    ran: Boolean(report),
+    timedOut: Boolean(r && r.timedOut),
+    output: output.slice(-20000),
+  };
 }
 
 function classify({ agentResult, tests, changes, agentReportedError }) {
