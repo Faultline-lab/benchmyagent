@@ -199,8 +199,13 @@ async function cmdApp(opts) {
   console.log(c.dim('  Press Ctrl+C to stop.'));
   console.log('');
   await new Promise((resolve) => {
-    process.once('SIGINT', resolve);
-    process.once('SIGTERM', resolve);
+    const onSignal = () => {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      resolve();
+    };
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
   });
   await close();
   return 0;
@@ -443,7 +448,9 @@ async function main(argv) {
   if (!cmd || cmd === 'run') {
     const events = createEventLog(opts.events);
     try {
-      return await cmdRun(opts, events);
+      const code = await cmdRun(opts, events);
+      if (code) events({ type: 'run-error', message: `run exited with code ${code}` });
+      return code;
     } catch (err) {
       events({ type: 'run-error', message: err && err.message ? err.message : String(err) });
       throw err;

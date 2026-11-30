@@ -3,8 +3,13 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
+const Module = require('node:module');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { cli } = require('./helpers');
+const { main } = require('../src/cli');
+
+const BIN = path.join(__dirname, '..', 'bin', 'faultline.js');
 
 const tmpDirs = [];
 
@@ -148,6 +153,117 @@ test('run without --events is unchanged', () => {
   assert.strictEqual(report.attempts.length, 1);
   assert.strictEqual(report.attempts[0].passed, true);
   assert.ok(fs.existsSync(path.join(out, 'report.html')));
+});
+
+test('events: output carries agent, scenario, rep and caps lines at 500 chars', () => {
+  const tmp = scratch();
+  const eventsFile = path.join(tmp, 'events.jsonl');
+  const out = path.join(tmp, 'out');
+  // No spaces in the -e token: --agent-cmd splits on whitespace and takes no quoting.
+  const code = "console.log('first-output-line');console.log('x'.repeat(700))";
+  const r = cli([
+    'run',
+    '--agents',
+    'echo',
+    '--agent-cmd',
+    `echo=node -e ${code}`,
+    '--scenarios',
+    'pagination-off-by-one',
+    '--repeat',
+    '2',
+    '--events',
+    eventsFile,
+    '--out',
+    out,
+    '--workdir',
+    tmp,
+    '--yes',
+    '--no-open',
+  ]);
+  assert.strictEqual(r.status, 0, r.stderr);
+  const outputs = readEvents(eventsFile).filter((e) => e.type === 'output');
+  assert.deepStrictEqual(
+    outputs.map((e) => [e.rep, e.line]),
+    [
+      [1, 'first-output-line'],
+      [1, 'x'.repeat(500)],
+      [2, 'first-output-line'],
+      [2, 'x'.repeat(500)],
+    ]
+  );
+  for (const e of outputs) {
+    assert.strictEqual(e.agent, 'echo');
+    assert.strictEqual(e.scenario, 'pagination-off-by-one');
+  }
+});
+
+test('app: passes port, dir and open to start, prints the url, closes on shutdown', async () => {
+  const tmp = scratch();
+  const cliFile = require.resolve('../src/cli');
+  const serverFile = path.join(path.dirname(cliFile), 'app', 'server.js');
+  let startArgs = null;
+  let closed = 0;
+  const server = {
+    start(opts) {
+      startArgs = opts;
+      return { url: 'http://127.0.0.1:4321', close: async () => closed++ };
+    },
+  };
+  const origResolve = Module._resolveFilename;
+  const origLog = console.log;
+  const logs = [];
+  const sigint = process.listenerCount('SIGINT');
+  const sigterm = process.listenerCount('SIGTERM');
+  Module._resolveFilename = function (request, parent, ...rest) {
+    if (request === './app/server' && parent && parent.filename === cliFile) return serverFile;
+    return origResolve.call(this, request, parent, ...rest);
+  };
+  // src/app/server.js does not exist yet, so the cached stub is the only module the require can find.
+  require.cache[serverFile] = { id: serverFile, filename: serverFile, loaded: true, exports: server };
+  console.log = (...args) => logs.push(args.join(' '));
+  let pending = null;
+  try {
+    const dir = path.join(tmp, 'results');
+    pending = main(['app', '--port', '4321', '--dir', dir, '--no-open']);
+    await new Promise((resolve) => setImmediate(resolve)); // let cmdApp register its signal listeners
+    assert.deepStrictEqual(startArgs, { port: 4321, dir: path.resolve(dir), open: false });
+    assert.ok(logs.some((line) => line.includes('http://127.0.0.1:4321')), 'url was not printed');
+    process.emit('SIGINT'); // Windows cannot send SIGINT to a child, so emit it in-process
+    assert.strictEqual(await pending, 0);
+    assert.strictEqual(closed, 1);
+    assert.strictEqual(process.listenerCount('SIGINT'), sigint);
+    assert.strictEqual(process.listenerCount('SIGTERM'), sigterm);
+  } finally {
+    process.emit('SIGINT');
+    process.emit('SIGTERM');
+    if (pending) await pending.catch(() => {});
+    console.log = origLog;
+    Module._resolveFilename = origResolve;
+    delete require.cache[serverFile];
+  }
+});
+
+test('events: run-error is written when the run stops without throwing or a scenario is invalid', () => {
+  const tmp = scratch();
+  // No PATH means no agent CLIs are found, so cmdRun returns 1 instead of throwing.
+  const stoppedFile = path.join(tmp, 'stopped.jsonl');
+  const stopped = spawnSync(process.execPath, [BIN, 'run', '--events', stoppedFile, '--no-open'], {
+    cwd: path.join(__dirname, '..'),
+    encoding: 'utf8',
+    env: { ...process.env, PATH: '', Path: '', NO_COLOR: '1' },
+    timeout: 120000,
+  });
+  assert.strictEqual(stopped.status, 1, stopped.stderr);
+  const stoppedEvents = readEvents(stoppedFile);
+  assert.deepStrictEqual(stoppedEvents.map((e) => e.type), ['run-error']);
+  assert.match(stoppedEvents[0].message, /exited with code 1/);
+
+  const invalidFile = path.join(tmp, 'invalid.jsonl');
+  const invalid = cli(['run', '--agents', 'oracle', '--scenarios', 'not-a-scenario', '--events', invalidFile, '--no-open']);
+  assert.notStrictEqual(invalid.status, 0);
+  const invalidEvents = readEvents(invalidFile);
+  assert.deepStrictEqual(invalidEvents.map((e) => e.type), ['run-error']);
+  assert.match(invalidEvents[0].message, /Unknown scenario/);
 });
 
 test('events: run-error is written when the run fails to start', () => {
