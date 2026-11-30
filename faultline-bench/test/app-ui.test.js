@@ -137,6 +137,7 @@ test('lib: URL hash parsing and state round-trip', async () => {
     maxTime: 45,
     density: 'compact',
     charts: true,
+    pictures: true,
     cmp: 'run-prev',
     hide: ['codex::gpt-5::high'],
     sort: 'claude::sonnet::',
@@ -500,9 +501,16 @@ test('fixture server serves public UI, replaces __TOKEN__, and streams SSE event
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/api/agents') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify([
+        { id: 'claude', name: 'Claude Code', version: null, builtin: false, supportsEffort: true, installed: true },
+        { id: 'oracle', name: 'Oracle (reference solution)', version: null, builtin: true, supportsEffort: false, installed: true },
+      ]));
+    }
     if (req.method === 'GET' && url.pathname === '/api/runs') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify([{ id: 'r1', name: savedName || 'Fixture Run', status: 'running', startedAt: '2026-11-30T10:00:00Z', finishedAt: null, agents: [{ id: 'claude', name: 'Claude Code', model: null, effort: null }], scenarios: ['csv-parser'], repeat: 1, passed: 0, attempts: 1, finished: 0, total: 1, costUsd: null }]));
+      return res.end(JSON.stringify([{ id: 'r1', name: savedName || 'Fixture Run', status: 'running', startedAt: '2026-11-30T10:00:00Z', finishedAt: null, agents: [{ id: 'claude', name: 'Claude Code', model: null, effort: null }], scenarios: ['csv-parser'], repeat: 1, passed: 0, errors: 0, attempts: 1, finished: 0, total: 1, costUsd: null }]));
     }
     if (req.method === 'GET' && url.pathname === '/api/runs/r1') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -614,4 +622,767 @@ test('fixture server serves public UI, replaces __TOKEN__, and streams SSE event
   });
   assert.equal(stopRes.status, 200);
   assert.equal(stopped, true);
+});
+
+// ---------- Minimal Mock DOM Harness for app.js tests ----------
+
+function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
+  class MockNode {
+    constructor(nodeType, text = '') {
+      this.nodeType = nodeType;
+      this.textContent = text;
+      this.parentNode = null;
+    }
+  }
+  class MockElement extends MockNode {
+    constructor(tagName) {
+      super(1);
+      this.tagName = tagName.toUpperCase();
+      this.attributes = new Map();
+      this.childrenList = [];
+      this.listeners = new Map();
+      this._text = '';
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+      this.open = false;
+      this.selected = false;
+    }
+    get id() { return this.attributes.get('id') || ''; }
+    set id(v) { this.attributes.set('id', String(v)); }
+    get className() { return this.attributes.get('class') || ''; }
+    set className(v) { this.attributes.set('class', String(v)); }
+    get childNodes() { return this.childrenList; }
+    get children() { return this.childrenList.filter((c) => c.nodeType === 1); }
+    get textContent() {
+      if (!this.childrenList.length) return this._text;
+      return this.childrenList.map((c) => c.textContent).join('');
+    }
+    set textContent(v) {
+      this.childrenList = [];
+      this._text = v == null ? '' : String(v);
+    }
+    setAttribute(k, v) { this.attributes.set(String(k), String(v)); }
+    getAttribute(k) { return this.attributes.has(String(k)) ? this.attributes.get(String(k)) : null; }
+    hasAttribute(k) { return this.attributes.has(String(k)); }
+    removeAttribute(k) { this.attributes.delete(String(k)); }
+    addEventListener(ev, fn) {
+      if (!this.listeners.has(ev)) this.listeners.set(ev, []);
+      this.listeners.get(ev).push(fn);
+    }
+    removeEventListener(ev, fn) {
+      const list = this.listeners.get(ev);
+      if (list) this.listeners.set(ev, list.filter((x) => x !== fn));
+    }
+    dispatchEvent(ev) {
+      ev.target = ev.target || this;
+      ev.preventDefault = ev.preventDefault || (() => {});
+      for (const fn of this.listeners.get(ev.type) || []) fn(ev);
+    }
+    click() {
+      if (this.tagName === 'INPUT' && this.getAttribute('type') === 'checkbox') {
+        this.checked = !this.checked;
+        this.dispatchEvent({ type: 'change', target: this });
+      } else {
+        this.dispatchEvent({ type: 'click', target: this });
+      }
+    }
+    focus() {}
+    setSelectionRange() {}
+    showModal() { this.open = true; }
+    close() { this.open = false; this.dispatchEvent({ type: 'close' }); }
+    remove() {
+      if (this.parentNode) {
+        this.parentNode.childrenList = this.parentNode.childrenList.filter((c) => c !== this);
+        this.parentNode = null;
+      }
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n instanceof MockNode) {
+          n.parentNode = this;
+          this.childrenList.push(n);
+        } else {
+          // Real DOM converts null/undefined/primitives via String(n)
+          const tn = new MockNode(3, String(n));
+          tn.parentNode = this;
+          this.childrenList.push(tn);
+        }
+      }
+    }
+    replaceChildren(...nodes) {
+      this.childrenList = [];
+      this._text = '';
+      this.append(...nodes);
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    querySelectorAll(sel) {
+      const parts = sel.trim().split(/\s+/);
+      const matchPart = (el, part) => {
+        if (part.startsWith('#')) return el.id === part.slice(1);
+        if (part.startsWith('.')) return el.className.split(/\s+/).includes(part.slice(1));
+        const m = part.match(/^([a-z0-9]+)?(?:\.([a-z0-9_-]+))?(?:\[([^\]]+)\])?$/i);
+        if (!m) return false;
+        if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+        if (m[2] && !el.className.split(/\s+/).includes(m[2])) return false;
+        if (m[3]) {
+          const [ak, av] = m[3].split('=');
+          if (av !== undefined) return el.getAttribute(ak) === av.replace(/^["']|["']$/g, '');
+          return el.hasAttribute(ak);
+        }
+        return true;
+      };
+      const findMatching = (root, part) => {
+        const out = [];
+        const walk = (el) => {
+          for (const c of el.children) {
+            if (matchPart(c, part)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(root);
+        return out;
+      };
+      let current = [this];
+      for (const p of parts) {
+        const next = [];
+        for (const node of current) next.push(...findMatching(node, p));
+        current = next;
+      }
+      return [...new Set(current)];
+    }
+  }
+
+  const byId = new Map();
+  const makeEl = (tag, id, attrs = {}) => {
+    const el = new MockElement(tag);
+    if (id) {
+      el.id = id;
+      byId.set(id, el);
+    }
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+  };
+
+  const docEl = makeEl('html');
+  const body = makeEl('body');
+  const tokenMeta = makeEl('meta', null, { name: 'faultline-token', content: 'tok-1' });
+  const themeMeta = makeEl('meta', null, { name: 'theme-color', content: '#f7f7f8' });
+  const topnav = makeEl('nav', null, { class: 'topnav' });
+  for (const nav of ['runs', 'new', 'leaderboard', 'compare']) {
+    topnav.append(makeEl('a', null, { href: `#/${nav}`, 'data-nav': nav }));
+  }
+  const pickerBtn = makeEl('button', 'run-picker-btn');
+  const pickerKbd = makeEl('kbd', 'picker-kbd', { class: 'kbd' });
+  pickerKbd.textContent = '⌘K';
+  pickerBtn.append(pickerKbd);
+  const mainEl = makeEl('main', 'main');
+  const liveStatus = makeEl('div', 'live-status');
+  const connBanner = makeEl('div', 'conn-banner');
+  const connBannerText = makeEl('span', 'conn-banner-text');
+  const connRetryBtn = makeEl('button', 'conn-retry-btn');
+  const themeSelect = makeEl('select', 'theme-select');
+  const cellDialog = makeEl('dialog', 'cell-dialog');
+  const cellDialogTitle = makeEl('h2', 'cell-dialog-title');
+  const cellDialogSub = makeEl('p', 'cell-dialog-sub');
+  const cellDialogTabs = makeEl('div', 'cell-dialog-tabs');
+  const cellDialogBody = makeEl('div', 'cell-dialog-body');
+  const cellDialogClose = makeEl('button', 'cell-dialog-close');
+  const repPrevBtn = makeEl('button', 'rep-prev-btn');
+  const repNextBtn = makeEl('button', 'rep-next-btn');
+  const repLabel = makeEl('span', 'rep-label');
+  const noteForm = makeEl('form', 'cell-note-form');
+  const noteUpBtn = makeEl('button', 'note-up-btn');
+  const noteDownBtn = makeEl('button', 'note-down-btn');
+  const noteComment = makeEl('input', 'note-comment');
+  const noteSaveBtn = makeEl('button', 'note-save-btn');
+  const noteStatus = makeEl('span', 'note-status');
+  const pickerDialog = makeEl('dialog', 'picker-dialog');
+  const pickerCloseBtn = makeEl('button', 'picker-close-btn');
+  const pickerSearch = makeEl('input', 'picker-search');
+  const pickerList = makeEl('ul', 'picker-list');
+  const confirmDialog = makeEl('dialog', 'confirm-dialog');
+  const confirmTitle = makeEl('h2', 'confirm-dialog-title');
+  const confirmBody = makeEl('p', 'confirm-dialog-body');
+  const confirmCancelBtn = makeEl('button', 'confirm-cancel-btn');
+  const confirmOkBtn = makeEl('button', 'confirm-ok-btn');
+
+  body.append(topnav, pickerBtn, mainEl, liveStatus, connBanner, connBannerText, connRetryBtn, themeSelect, cellDialog, pickerDialog, confirmDialog);
+
+  const document = {
+    title: 'Faultline Bench',
+    documentElement: docEl,
+    body,
+    createElement(tag) { return new MockElement(tag); },
+    createElementNS(_ns, tag) { return new MockElement(tag); },
+    createTextNode(txt) { return new MockNode(3, String(txt)); },
+    getElementById(id) {
+      if (byId.has(id)) return byId.get(id);
+      const walk = (el) => {
+        for (const c of el.children) {
+          if (c.id === id) return c;
+          const found = walk(c);
+          if (found) return found;
+        }
+        return null;
+      };
+      return walk(body);
+    },
+    querySelector(sel) {
+      if (sel.includes('faultline-token')) return tokenMeta;
+      if (sel.includes('theme-color')) return themeMeta;
+      return body.querySelector(sel);
+    },
+    querySelectorAll(sel) { return body.querySelectorAll(sel); },
+  };
+
+  const windowListeners = new Map();
+  const windowObj = {
+    location: { hash: initialHash },
+    innerWidth: 1280,
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener(ev, fn) {
+      if (!windowListeners.has(ev)) windowListeners.set(ev, []);
+      windowListeners.get(ev).push(fn);
+    },
+  };
+  const historyObj = {
+    replaceState(_s, _t, url) {
+      windowObj.location.hash = url;
+    },
+  };
+  const navigatorObj = { platform, userAgent: platform };
+  return { document, window: windowObj, history: historyObj, navigator: navigatorObj, mainEl, body, pickerKbd };
+}
+
+async function mountApp({ hash = '#/runs', routes = {}, platform = 'Win32' } = {}) {
+  const lib = await loadLib();
+  const dom = createMockDom(hash, { platform });
+  const chartsCode = fs.readFileSync(path.join(PUBLIC_DIR, 'charts.js'), 'utf8')
+    .replace(/^import\s+[\s\S]*?from\s+['"][^'"]+['"];\s*/gm, '')
+    .replace(/^export\s+(?=(?:async\s+)?function)/gm, '');
+  const chartsMod = { exports: {} };
+  vm.runInNewContext(`${chartsCode}\nmodule.exports = { renderHeadToHeadChart, renderPassRateChart, renderTimeDistChart };`, {
+    module: chartsMod,
+    exports: chartsMod.exports,
+    document: dom.document,
+    fmtDuration: lib.fmtDuration,
+    fmtPct: lib.fmtPct,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+  });
+
+  const appCode = fs.readFileSync(path.join(PUBLIC_DIR, 'app.js'), 'utf8')
+    .replace(/^import\s+[\s\S]*?from\s+['"][^'"]+['"];\s*/gm, '');
+
+  const fetchMock = async (url) => {
+    const key = String(url);
+    if (routes[key] !== undefined) {
+      const val = typeof routes[key] === 'function' ? routes[key]() : routes[key];
+      return { ok: true, status: 200, json: async () => val, text: async () => String(val) };
+    }
+    return { ok: false, status: 404, json: async () => ({ error: 'not found' }), text: async () => 'not found' };
+  };
+
+  class MockEventSource {
+    constructor() {}
+    close() {}
+  }
+
+  const ctx = {
+    ...lib,
+    ...chartsMod.exports,
+    document: dom.document,
+    window: dom.window,
+    history: dom.history,
+    navigator: dom.navigator,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    fetch: fetchMock,
+    EventSource: MockEventSource,
+    URL,
+    URLSearchParams,
+    Blob: class {},
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    Error,
+    Promise,
+    setTimeout: (fn) => { return 0; },
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+  };
+  vm.runInNewContext(appCode, ctx);
+  // Flush async route() microtasks (nested Promise.all / apiGet)
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+  return { ...dom, ctx };
+}
+
+function collectTextNodes(node, out = []) {
+  if (node.nodeType === 3) out.push(node.textContent);
+  for (const c of node.childrenList || []) collectTextNodes(c, out);
+  return out;
+}
+
+// ---------- Tests for UI Defects 1-14 ----------
+
+test('UI (1): run page renders no literal "null" text nodes when progressStrip and chartsStrip are null', async () => {
+  const { mainEl } = await mountApp({
+    hash: '#/runs/run-1?charts=0',
+    routes: {
+      '/api/runs': [{ id: 'run-1', name: 'Null Check Run', status: 'done', agents: [{ id: 'claude', name: 'Claude Code' }], scenarios: ['s1'], repeat: 1, passed: 1, errors: 0, attempts: 1, finished: 1, total: 1, costUsd: null }],
+      '/api/runs/run-1': {
+        id: 'run-1',
+        name: 'Null Check Run',
+        status: 'done',
+        report: {
+          runId: 'run-1',
+          startedAt: '2026-11-30T10:00:00Z',
+          finishedAt: '2026-11-30T10:01:00Z',
+          config: { repeat: 1 },
+          agents: [{ id: 'claude', name: 'Claude Code', model: 'sonnet' }],
+          scenarios: [{ id: 's1', title: 'Task One', category: 'bugs' }],
+          attempts: [{ agent: 'claude', scenario: 's1', rep: 1, passed: true, category: 'passed', durationMs: 1000, tests: { passed: 1, total: 1, failures: [] }, usage: { costUsd: null } }],
+          references: {},
+        },
+        notes: [],
+      },
+    },
+  });
+  const textNodes = collectTextNodes(mainEl);
+  assert.equal(textNodes.includes('null'), false, `Found literal "null" text node in run page: ${JSON.stringify(textNodes)}`);
+});
+
+test('UI (2): #/new selects none by default, hides non-installed in closed details, separates built-ins, shows formula', async () => {
+  const { mainEl } = await mountApp({
+    hash: '#/new',
+    routes: {
+      '/api/agents': [
+        { id: 'claude', name: 'Claude Code', version: '2.1.0', builtin: false, supportsEffort: true, installed: true },
+        { id: 'codex', name: 'Codex CLI', version: null, builtin: false, supportsEffort: true, installed: false },
+        { id: 'oracle', name: 'Oracle', version: null, builtin: true, supportsEffort: false, installed: true },
+      ],
+      '/api/scenarios': [
+        { id: 's1', title: 'S1', category: 'bugs', difficulty: 'easy', suites: ['quick'] },
+        { id: 's2', title: 'S2', category: 'perf', difficulty: 'medium', suites: ['quick'] },
+      ],
+    },
+  });
+
+  const agentCbs = mainEl.querySelectorAll('input[type="checkbox"]').filter((el) => el.id.startsWith('ag-cb-'));
+  assert.ok(agentCbs.length >= 2);
+  assert.equal(agentCbs.some((cb) => cb.checked), false, 'no agent should be preselected by default');
+
+  const closedDetails = mainEl.querySelectorAll('details').find((d) => !d.open && d.textContent.includes('Codex CLI'));
+  assert.ok(closedDetails, 'not-installed agents must live in a closed <details> list');
+
+  const builtinGroup = mainEl.querySelector('.agent-group-builtin');
+  assert.ok(builtinGroup && builtinGroup.textContent.includes('Oracle'), 'built-ins must be in their own group');
+
+  const formula = mainEl.querySelector('#new-total-attempts');
+  assert.ok(formula, 'attempts formula must be rendered');
+  assert.match(formula.textContent, /0 agents × 2 tasks × 1 repeats = 0/);
+
+  const claudeCb = mainEl.querySelector('#ag-cb-claude');
+  claudeCb.click();
+  assert.match(mainEl.querySelector('#new-total-attempts').textContent, /1 agents × 2 tasks × 1 repeats = 2/);
+});
+
+test('UI (3): leaderboard excludes error attempts from solve rate, handles zero valid runs, low-sample unranked, ties share rank, links runs', async () => {
+  const lib = await loadLib();
+  const mkAttempts = (agent, count, passedCount, errCount = 0) => {
+    const list = [];
+    for (let i = 0; i < count; i++) {
+      list.push({
+        agent,
+        scenario: `t${(i % 5) + 1}`,
+        rep: Math.floor(i / 5) + 1,
+        passed: i < passedCount,
+        category: i < passedCount ? 'passed' : 'tests_failed',
+        durationMs: 1000,
+        usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.01 },
+        model: 'm1',
+      });
+    }
+    for (let j = 0; j < errCount; j++) {
+      list.push({
+        agent,
+        scenario: `t${(j % 5) + 1}`,
+        rep: 99 + j,
+        passed: false,
+        category: j % 2 === 0 ? 'agent_error' : 'timeout',
+        durationMs: 500,
+        usage: { costUsd: null },
+        model: 'm1',
+      });
+    }
+    return list;
+  };
+
+  const lb = lib.buildLeaderboard([
+    {
+      id: 'run-alpha',
+      status: 'done',
+      agents: [
+        { id: 'claude', name: 'Claude Code', builtin: false, model: 'm1' },
+        { id: 'gemini', name: 'Gemini CLI', builtin: false, model: 'm1' },
+        { id: 'codex', name: 'Codex CLI', builtin: false, model: 'm1' },
+        { id: 'qwen', name: 'Qwen Code', builtin: false, model: 'm1' },
+        { id: 'aider', name: 'Aider', builtin: false, model: 'm1' },
+      ],
+      attempts: [
+        ...mkAttempts('claude', 15, 12, 5), // 12/15 = 80%, 5 errors
+        ...mkAttempts('gemini', 15, 12, 0), // 12/15 = 80%, tie rank 1
+        ...mkAttempts('codex', 15, 9, 0),   // 9/15 = 60%, rank 3
+        ...mkAttempts('qwen', 3, 3, 2),     // low sample -> rank null
+        ...mkAttempts('aider', 0, 0, 4),    // 0 valid attempts -> no valid runs, unranked
+      ],
+    },
+  ]);
+
+  const byId = new Map(lb.map((e) => [e.agentId, e]));
+  assert.equal(byId.get('claude').attempts, 15);
+  assert.equal(byId.get('claude').errors, 5);
+  assert.ok(Math.abs(byId.get('claude').solveRate - 0.8) < 1e-9);
+  assert.equal(byId.get('claude').rank, 1);
+  assert.equal(byId.get('gemini').rank, 1, 'tied agents must share rank');
+  assert.equal(byId.get('codex').rank, 3, 'next rank after 2-way tie for 1st must be 3');
+  assert.equal(byId.get('qwen').lowSample, true);
+  assert.equal(byId.get('qwen').rank, null, 'low-sample rows must not get a rank number');
+  assert.equal(byId.get('aider').attempts, 0);
+  assert.equal(byId.get('aider').errors, 4);
+  assert.equal(byId.get('aider').solveRate, null);
+  assert.equal(byId.get('aider').rank, null);
+  assert.deepEqual(byId.get('claude').runIds, ['run-alpha']);
+  assert.equal(lb[lb.length - 1].agentId, 'aider', 'zero-valid-attempts row sits unranked at bottom');
+
+  const { mainEl } = await mountApp({
+    hash: '#/leaderboard',
+    routes: {
+      '/api/runs': [{ id: 'run-alpha', name: 'Alpha', status: 'done' }],
+      '/api/runs/run-alpha': {
+        id: 'run-alpha',
+        status: 'done',
+        report: {
+          runId: 'run-alpha',
+          config: { repeat: 3 },
+          agents: [
+            { id: 'claude', name: 'Claude Code', builtin: false, model: 'm1' },
+            { id: 'aider', name: 'Aider', builtin: false, model: 'm1' },
+          ],
+          scenarios: ['t1', 't2', 't3', 't4', 't5'].map((id) => ({ id, title: id })),
+          attempts: [...mkAttempts('claude', 15, 12, 2), ...mkAttempts('aider', 0, 0, 3)],
+        },
+        notes: [],
+      },
+    },
+  });
+
+  const headers = mainEl.querySelectorAll('thead th').map((th) => th.textContent);
+  assert.ok(headers.some((h) => h.includes('Errors')), 'Leaderboard must have Errors column');
+  assert.ok(mainEl.textContent.includes('no valid runs'), 'Zero valid attempts row must say no valid runs');
+  const runLinks = mainEl.querySelectorAll('tbody a').map((a) => a.getAttribute('href'));
+  assert.ok(runLinks.some((href) => href === '#/runs/run-alpha'), 'Leaderboard rows must link to runs');
+});
+
+test('UI (4) & (10): null cost/tokens show em dash + sr-only "not reported" (never $0.00), built-ins show "no AI"', async () => {
+  const lib = await loadLib();
+  const matrix = lib.buildMatrix({
+    id: 'm-builtin',
+    agents: [
+      { id: 'oracle', name: 'Oracle', builtin: true },
+      { id: 'codex', name: 'Codex CLI', builtin: false },
+    ],
+    scenarios: [{ id: 's1', title: 'S1' }],
+    attempts: [
+      { agent: 'oracle', scenario: 's1', rep: 1, state: 'done', passed: true, durationMs: 10, usage: { inputTokens: null, outputTokens: null, costUsd: null } },
+      { agent: 'codex', scenario: 's1', rep: 1, state: 'done', passed: true, durationMs: 1000, usage: { inputTokens: null, outputTokens: null, costUsd: null } },
+    ],
+  });
+  assert.equal(matrix.columns.find((c) => c.agentId === 'oracle').modelLabel, 'no AI');
+  assert.equal(matrix.columns.find((c) => c.agentId === 'codex').modelLabel, 'not reported');
+
+  const { mainEl } = await mountApp({
+    hash: '#/runs',
+    routes: {
+      '/api/runs': [{
+        id: 'r-null',
+        name: 'Null Cost Run',
+        status: 'done',
+        startedAt: '2026-11-30T10:00:00Z',
+        finishedAt: '2026-11-30T10:01:00Z',
+        agents: [{ id: 'codex', name: 'Codex CLI' }],
+        scenarios: ['s1'],
+        repeat: 1,
+        passed: 1,
+        errors: 0,
+        attempts: 1,
+        finished: 1,
+        total: 1,
+        costUsd: null,
+      }],
+    },
+  });
+  assert.equal(mainEl.textContent.includes('$0.00'), false, 'null cost must never render as $0.00');
+  const srOnlyNodes = mainEl.querySelectorAll('.sr-only').map((el) => el.textContent);
+  assert.ok(srOnlyNodes.includes('not reported'), 'null cost must include sr-only "not reported" label');
+  assert.ok(mainEl.textContent.includes('—'), 'null cost must display em dash');
+});
+
+test('UI (5): stopped partial run shows X/Y of N planned and "partial" label instead of 100%', async () => {
+  const { mainEl } = await mountApp({
+    hash: '#/runs',
+    routes: {
+      '/api/runs': [{
+        id: 'r-stop',
+        name: 'Stopped Run',
+        status: 'stopped',
+        startedAt: '2026-11-30T10:00:00Z',
+        finishedAt: '2026-11-30T10:01:00Z',
+        agents: [{ id: 'claude', name: 'Claude Code' }],
+        scenarios: ['s1', 's2', 's3', 's4', 's5'],
+        repeat: 3,
+        passed: 1,
+        errors: 0,
+        attempts: 1,
+        finished: 1,
+        total: 15,
+        costUsd: 0.02,
+      }],
+    },
+  });
+  assert.ok(mainEl.textContent.includes('1/1 of 15 planned'), `Expected "1/1 of 15 planned", got: ${mainEl.textContent}`);
+  assert.ok(mainEl.textContent.includes('partial'), 'Expected partial label');
+  assert.equal(mainEl.textContent.includes('100%'), false, 'Stopped partial run must not show 100%');
+});
+
+test('UI (7) & (8): run page sets document.title to run name or id, and charts open by default for finished runs', async () => {
+  const { document, mainEl } = await mountApp({
+    hash: '#/runs/run-named',
+    routes: {
+      '/api/runs': [{ id: 'run-named', name: 'My Named Benchmark', status: 'done' }],
+      '/api/runs/run-named': {
+        id: 'run-named',
+        name: 'My Named Benchmark',
+        status: 'done',
+        report: {
+          runId: 'run-named',
+          config: { repeat: 1 },
+          agents: [{ id: 'claude', name: 'Claude Code', model: 'sonnet' }],
+          scenarios: [{ id: 's1', title: 'S1' }],
+          attempts: [{ agent: 'claude', scenario: 's1', rep: 1, passed: true, category: 'passed', durationMs: 1000, usage: { costUsd: 0.01 } }],
+          references: {},
+        },
+        notes: [],
+      },
+    },
+  });
+  assert.ok(document.title.includes('My Named Benchmark'), `Expected document.title to include run name, got: ${document.title}`);
+  assert.ok(mainEl.querySelector('.charts-strip'), 'Charts strip should be open by default for finished runs');
+
+  const unnamed = await mountApp({
+    hash: '#/runs/2026-11-30-folder-id',
+    routes: {
+      '/api/runs': [{ id: '2026-11-30-folder-id', name: null, status: 'done' }],
+      '/api/runs/2026-11-30-folder-id': {
+        id: '2026-11-30-folder-id',
+        name: null,
+        status: 'done',
+        report: {
+          runId: '2026-11-30-folder-id',
+          config: { repeat: 1 },
+          agents: [{ id: 'claude', name: 'Claude Code', model: 'sonnet' }],
+          scenarios: [{ id: 's1', title: 'S1' }],
+          attempts: [{ agent: 'claude', scenario: 's1', rep: 1, passed: true, category: 'passed', durationMs: 1000, usage: {} }],
+          references: {},
+        },
+        notes: [],
+      },
+    },
+  });
+  assert.ok(unnamed.document.title.includes('2026-11-30-folder-id'));
+});
+
+test('UI (9) & (11): compare keeps URL order as baseline, runs header says Select, shortcut hint uses Ctrl K on Win/Linux', async () => {
+  const lib = await loadLib();
+  assert.deepEqual(lib.selectCompareIds(['run-b', 'run-a'], [{ id: 'run-a' }, { id: 'run-b' }]), ['run-b', 'run-a']);
+  assert.equal(lib.shortcutHint('Win32'), 'Ctrl K');
+  assert.equal(lib.shortcutHint('Linux x86_64'), 'Ctrl K');
+  assert.equal(lib.shortcutHint('MacIntel'), '⌘K');
+
+  const runsPage = await mountApp({
+    hash: '#/runs',
+    platform: 'Win32',
+    routes: {
+      '/api/runs': [{ id: 'r1', name: 'Run 1', status: 'done', agents: [], scenarios: ['s1'], repeat: 1, passed: 1, errors: 0, attempts: 1, finished: 1, total: 1, costUsd: null }],
+    },
+  });
+  assert.equal(runsPage.pickerKbd.textContent, 'Ctrl K');
+  const firstTh = runsPage.mainEl.querySelector('thead th');
+  assert.equal(firstTh.textContent, 'Select');
+
+  const cmpPage = await mountApp({
+    hash: '#/compare?ids=run-b,run-a',
+    routes: {
+      '/api/runs': [
+        { id: 'run-a', name: 'Run A', status: 'done' },
+        { id: 'run-b', name: 'Run B', status: 'done' },
+      ],
+      '/api/runs/run-a': {
+        id: 'run-a',
+        name: 'Run A',
+        status: 'done',
+        report: { runId: 'run-a', config: { repeat: 1 }, agents: [{ id: 'claude', name: 'Claude' }], scenarios: [{ id: 's1', title: 'Task 1' }], attempts: [{ agent: 'claude', scenario: 's1', rep: 1, passed: false, durationMs: 100, usage: {} }] },
+        notes: [],
+      },
+      '/api/runs/run-b': {
+        id: 'run-b',
+        name: 'Run B',
+        status: 'done',
+        report: { runId: 'run-b', config: { repeat: 1 }, agents: [{ id: 'claude', name: 'Claude' }], scenarios: [{ id: 's1', title: 'Task 1' }], attempts: [{ agent: 'claude', scenario: 's1', rep: 1, passed: true, durationMs: 100, usage: {} }] },
+        notes: [],
+      },
+    },
+  });
+  const cmpHeaders = cmpPage.mainEl.querySelectorAll('thead th');
+  assert.ok(cmpHeaders[0].className.includes('task-col'), 'Compare task column must use sticky task-col class');
+  assert.ok(cmpHeaders[1].textContent.includes('Run B'), 'First compare column must be URL baseline Run B');
+  assert.ok(cmpHeaders[2].textContent.includes('Run A'), 'Second compare column must be Run A');
+});
+
+test('UI (6): cell thumbnails >= 200px in comfortable density and Pictures gallery shows reference first with >= 320px keyboard cards', async () => {
+  const css = fs.readFileSync(path.join(PUBLIC_DIR, 'app.css'), 'utf8');
+  const thumbRule = css.match(/\.cell-thumb\s*\{([^}]*)\}/);
+  assert.ok(thumbRule, '.cell-thumb CSS rule must exist');
+  const widthMatch = thumbRule[1].match(/width\s*:\s*(\d+)px/);
+  assert.ok(widthMatch && Number(widthMatch[1]) >= 200, `.cell-thumb width must be >= 200px, got: ${thumbRule[1]}`);
+  assert.match(css, /\.pic-gallery-grid[\s\S]*?320px/, '.pic-gallery-grid must size cards at >= 320px');
+
+  const { mainEl } = await mountApp({
+    hash: '#/runs/run-pic',
+    routes: {
+      '/api/runs': [{ id: 'run-pic', name: 'Visual Run', status: 'done' }],
+      '/api/runs/run-pic': {
+        id: 'run-pic',
+        name: 'Visual Run',
+        status: 'done',
+        report: {
+          runId: 'run-pic',
+          config: { repeat: 1 },
+          agents: [
+            { id: 'claude', name: 'Claude Code', model: 'sonnet' },
+            { id: 'codex', name: 'Codex CLI', model: 'gpt-5' },
+          ],
+          scenarios: [{ id: 'hex', title: 'Spinning Hexagon', category: 'visual', render: 'svg' }],
+          attempts: [
+            { agent: 'claude', scenario: 'hex', rep: 1, passed: true, category: 'passed', durationMs: 1000, usage: {}, files: { render: 'attempts/claude.svg' } },
+            { agent: 'codex', scenario: 'hex', rep: 1, passed: false, category: 'tests_failed', durationMs: 1200, usage: {}, files: { render: 'attempts/codex.svg' } },
+          ],
+          references: { hex: 'reference/hex.render.svg' },
+        },
+        notes: [],
+      },
+    },
+  });
+
+  const picBtn = mainEl.querySelectorAll('button').find((b) => b.textContent === 'Pictures');
+  assert.ok(picBtn, 'Run toolbar must have Pictures toggle button');
+  assert.equal(picBtn.getAttribute('aria-pressed'), 'false');
+  picBtn.click();
+  const picBtnAfter = mainEl.querySelectorAll('button').find((b) => b.textContent === 'Pictures');
+  assert.equal(picBtnAfter.getAttribute('aria-pressed'), 'true');
+
+  const gallery = mainEl.querySelector('.pic-gallery');
+  assert.ok(gallery, 'Toggling Pictures must render .pic-gallery');
+  const grid = gallery.querySelector('.pic-gallery-grid');
+  assert.ok(grid && grid.children.length >= 3, 'Gallery grid must contain reference + agent cards');
+  assert.ok(grid.children[0].textContent.includes('Reference'), 'First card in gallery must be Reference');
+  const agentButtons = grid.querySelectorAll('button.pic-card-btn');
+  assert.equal(agentButtons.length, 2, 'Each agent in gallery must be a keyboard-focusable <button>');
+});
+
+test('UI (12), (13), (14): contrast >= 4.5:1 from CSS tokens in both themes, no body overflow-x hidden, single dark token source', () => {
+  const css = fs.readFileSync(path.join(PUBLIC_DIR, 'app.css'), 'utf8');
+
+  // (13) No overflow-x: hidden on html, body
+  const htmlBodyBlock = css.match(/html\s*,\s*body\s*\{([^}]*)\}/i);
+  assert.ok(htmlBodyBlock, 'html, body block must exist');
+  assert.equal(/overflow-x\s*:\s*hidden/i.test(htmlBodyBlock[1]), false, 'html, body must not have overflow-x: hidden');
+
+  // (14) Single dark token source (no duplicate @media (prefers-color-scheme: dark) token block)
+  const darkBlocks = css.match(/--bg\s*:/g) || [];
+  assert.equal(darkBlocks.length, 2, 'app.css must have exactly 2 --bg declarations (one light :root, one dark :root[data-theme="dark"])');
+
+  // (12) Contrast >= 4.5:1 computed directly from CSS tokens
+  const parseVars = (block) => {
+    const vars = {};
+    for (const m of block.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+      vars[m[1]] = m[2].trim();
+    }
+    return vars;
+  };
+  const lightMatch = css.match(/:root\s*\{([^}]*)\}/);
+  const darkMatch = css.match(/:root\[data-theme="dark"\]\s*\{([^}]*)\}/);
+  assert.ok(lightMatch && darkMatch, 'both :root and :root[data-theme="dark"] token blocks must exist');
+
+  const light = parseVars(lightMatch[1]);
+  const dark = { ...light, ...parseVars(darkMatch[1]) };
+
+  const parseColor = (val, backdropRgb = null) => {
+    if (val.startsWith('#')) {
+      const hex = val.length === 4
+        ? `#${val[1]}${val[1]}${val[2]}${val[2]}${val[3]}${val[3]}`
+        : val;
+      const n = parseInt(hex.slice(1), 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+    const rgba = val.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    assert.ok(rgba, `Unsupported color token value: ${val}`);
+    const rgb = [Number(rgba[1]), Number(rgba[2]), Number(rgba[3])];
+    const a = rgba[4] !== undefined ? Number(rgba[4]) : 1;
+    if (a < 1 && backdropRgb) {
+      return rgb.map((c, i) => c * a + backdropRgb[i] * (1 - a));
+    }
+    return rgb;
+  };
+  const luminance = ([r, g, b]) => {
+    const lin = (c) => {
+      const s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  };
+  const contrast = (fg, bg) => {
+    const l1 = luminance(fg);
+    const l2 = luminance(bg);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  for (const [name, t] of [['light', light], ['dark', dark]]) {
+    const primaryBg = parseColor(t['--primary-bg'] || t['--accent']);
+    const primaryInk = parseColor(t['--primary-ink'] || '#ffffff');
+    assert.ok(contrast(primaryInk, primaryBg) >= 4.5, `${name} primary contrast < 4.5:1`);
+
+    const dangerBg = parseColor(t['--danger-bg'] || t['--bad']);
+    const dangerInk = parseColor(t['--danger-ink'] || '#ffffff');
+    assert.ok(contrast(dangerInk, dangerBg) >= 4.5, `${name} danger contrast < 4.5:1`);
+
+    const skipBg = parseColor(t['--primary-bg'] || t['--accent']);
+    const skipInk = parseColor(t['--primary-ink'] || '#ffffff');
+    assert.ok(contrast(skipInk, skipBg) >= 4.5, `${name} skip-link contrast < 4.5:1`);
+
+    const surface = parseColor(t['--surface']);
+    const navBg = parseColor(t['--accent-soft'], surface);
+    const navInk = parseColor(t['--accent']);
+    assert.ok(contrast(navInk, navBg) >= 4.5, `${name} current nav contrast < 4.5:1`);
+  }
 });
