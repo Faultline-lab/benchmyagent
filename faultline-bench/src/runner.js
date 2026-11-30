@@ -131,7 +131,7 @@ async function runAttempt({ agent, scenario, rep, workRoot, outDir, timeoutSec, 
       cwd: workspace,
       timeoutMs,
       logFile,
-      onLine,
+      onLine: onLine && ((line) => onLine(line, { agent: agent.id, scenario: scenario.id, rep })),
       // PWD too: some CLIs (OpenCode) take their project dir from PWD, not the spawn cwd.
       env: { ...process.env, PWD: workspace, FORCE_COLOR: '0', NO_COLOR: '1' },
     });
@@ -223,7 +223,7 @@ async function renderPicture(scenario, workspace, outFile) {
  * Runs every (agent x scenario x repeat). Agents run in parallel (different providers),
  * each agent works through its own queue sequentially.
  */
-async function runBenchmark({ agents, scenarios, repeat, timeoutSec, models = {}, efforts = {}, outDir, workRoot, parallel, onProgress }) {
+async function runBenchmark({ agents, scenarios, repeat, timeoutSec, models = {}, efforts = {}, outDir, workRoot, parallel, onProgress, onLine }) {
   // Without git every attempt would silently look like "no changes".
   if (!which('git')) throw new Error('git is required to detect agent changes but was not found on PATH. Install git and try again.');
   const ownWorkRoot = !workRoot;
@@ -238,7 +238,7 @@ async function runBenchmark({ agents, scenarios, repeat, timeoutSec, models = {}
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
   try {
-    return { results: await runQueues({ agents, scenarios, repeat, timeoutSec, models, efforts, outDir, workRoot, parallel, onProgress }) };
+    return { results: await runQueues({ agents, scenarios, repeat, timeoutSec, models, efforts, outDir, workRoot, parallel, onProgress, onLine }) };
   } finally {
     process.off('SIGINT', onSignal);
     process.off('SIGTERM', onSignal);
@@ -246,7 +246,7 @@ async function runBenchmark({ agents, scenarios, repeat, timeoutSec, models = {}
   }
 }
 
-async function runQueues({ agents, scenarios, repeat, timeoutSec, models = {}, efforts = {}, outDir, workRoot, parallel, onProgress }) {
+async function runQueues({ agents, scenarios, repeat, timeoutSec, models = {}, efforts = {}, outDir, workRoot, parallel, onProgress, onLine }) {
   const results = [];
   const queues = agents.map((agent) => {
     const jobs = [];
@@ -266,6 +266,7 @@ async function runQueues({ agents, scenarios, repeat, timeoutSec, models = {}, e
         timeoutSec,
         model: models[job.agent.id],
         effort: efforts[job.agent.id],
+        onLine,
       });
       results.push(r);
       finished++;

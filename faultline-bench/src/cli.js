@@ -16,10 +16,16 @@ const HELP = `
 ${c.bold('Faultline Bench')} ${VERSION} · find the best AI coding agent for your codebase
 
 ${c.bold('Usage')}
+  faultline app [options]       Open the local app — set up, watch and compare runs (recommended)
   faultline                     Interactive: detect agents, pick, run, open report
   faultline run [options]       Run the benchmark
   faultline detect              List coding-agent CLIs installed on this machine
   faultline list                List built-in scenarios
+
+${c.bold('App options')}
+  --port <n>             Port on 127.0.0.1
+  --dir <dir>            Results folder to browse (default ./faultline-results)
+  --no-open              Do not open the browser
 
 ${c.bold('Run options')}
   --agents <ids>         Comma list, e.g. claude,codex  ("all" = every installed agent)
@@ -50,7 +56,7 @@ const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 function parseArgs(argv) {
   const opts = { _: [], model: [], effort: [], agentCmd: [], open: true, yes: false };
-  const takes = new Set(['agents', 'suite', 'scenarios', 'repeat', 'timeout', 'model', 'effort', 'agent-cmd', 'parallel', 'out', 'workdir']);
+  const takes = new Set(['agents', 'suite', 'scenarios', 'repeat', 'timeout', 'model', 'effort', 'agent-cmd', 'parallel', 'out', 'workdir', 'events', 'port', 'dir']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-h' || a === '--help') opts.help = true;
@@ -73,6 +79,20 @@ function parseArgs(argv) {
     else opts._.push(a);
   }
   return opts;
+}
+
+// Side channel for the local app: JSON lines, written synchronously. A bad path must never fail the run.
+function createEventLog(file) {
+  if (!file) return () => {};
+  let broken = false;
+  return (event) => {
+    if (broken) return;
+    try {
+      fs.appendFileSync(file, `${JSON.stringify({ t: new Date().toISOString(), ...event })}\n`);
+    } catch {
+      broken = true;
+    }
+  };
 }
 
 function resolveEfforts(specs, agents = []) {
@@ -170,6 +190,22 @@ function cmdList() {
   return 0;
 }
 
+async function cmdApp(opts) {
+  const port = intOpt(opts.port, 'port', 0, 65535);
+  const dir = path.resolve(opts.dir || 'faultline-results');
+  banner();
+  const { url, close } = await require('./app/server').start({ port, dir, open: opts.open });
+  console.log(`  ${c.bold('App')}  ${url}`);
+  console.log(c.dim('  Press Ctrl+C to stop.'));
+  console.log('');
+  await new Promise((resolve) => {
+    process.once('SIGINT', resolve);
+    process.once('SIGTERM', resolve);
+  });
+  await close();
+  return 0;
+}
+
 async function chooseAgents(detected, opts) {
   const installed = detected.filter((a) => a.installed);
   if (opts.agents) {
@@ -222,7 +258,7 @@ async function chooseSuite(opts) {
   return 'quick';
 }
 
-async function cmdRun(opts) {
+async function cmdRun(opts, events = () => {}) {
   banner();
   const customs = opts.agentCmd.map(parseCustomAgent);
   const models = {};
@@ -294,6 +330,14 @@ async function cmdRun(opts) {
   const startedAt = new Date().toISOString();
   const nameOf = (id) => (agents.find((a) => a.id === id) || {}).name || id;
   const nameWidth = Math.max(...agents.map((a) => a.name.length));
+  events({
+    type: 'run-start',
+    runId,
+    agents: agents.map((a) => ({ id: a.id, name: a.name })),
+    scenarios: scenarios.map((s) => ({ id: s.id, title: s.title })),
+    repeat,
+    total: runs,
+  });
 
   console.log('');
   const inFlight = new Map();
@@ -314,14 +358,32 @@ async function cmdRun(opts) {
     outDir,
     workRoot: opts.workdir || process.env.FAULTLINE_WORKDIR ? path.resolve(opts.workdir || process.env.FAULTLINE_WORKDIR, `faultline-${runId}`) : undefined,
     parallel,
+    onLine: (line, ctx) => events({ type: 'output', agent: ctx.agent, scenario: ctx.scenario, rep: ctx.rep, line: line.slice(0, 500) }),
     onProgress: (ev) => {
       const key = `${ev.agent.name} · ${ev.scenario.id}${repeat > 1 ? ` #${ev.rep}` : ''}`;
       if (ev.type === 'start') {
+        events({ type: 'attempt-start', agent: ev.agent.id, scenario: ev.scenario.id, rep: ev.rep });
         inFlight.set(key, Date.now());
         return;
       }
       inFlight.delete(key);
       const r = ev.result;
+      events({
+        type: 'attempt-end',
+        agent: r.agent,
+        scenario: r.scenario,
+        rep: r.rep,
+        passed: r.passed,
+        category: r.category,
+        reason: r.reason,
+        durationMs: r.durationMs,
+        tests: { passed: r.tests.passed, total: r.tests.total },
+        costUsd: r.usage.costUsd,
+        model: r.model,
+        effort: r.effort,
+        finished: ev.finished,
+        total: ev.total,
+      });
       const mark = r.passed ? c.green('✓') : c.red('✗');
       const why = r.passed ? '' : c.dim(`  ${CATEGORY_LABEL[r.category]}${r.reason ? ` (${r.reason})` : ''}`);
       const cost = r.usage.costUsd != null ? c.dim(`  ${fmtCost(r.usage.costUsd)}`) : '';
@@ -357,6 +419,7 @@ async function cmdRun(opts) {
     attempts: results,
   };
   const { htmlPath, jsonPath } = writeReports(report, outDir);
+  events({ type: 'run-end', runId });
   printSummary(report);
   console.log('');
   console.log(`  ${c.bold('Report')}  ${htmlPath}`);
@@ -377,8 +440,16 @@ async function main(argv) {
     return 0;
   }
   const cmd = opts._[0];
-  if (!cmd) return cmdRun(opts);
-  if (cmd === 'run') return cmdRun(opts);
+  if (!cmd || cmd === 'run') {
+    const events = createEventLog(opts.events);
+    try {
+      return await cmdRun(opts, events);
+    } catch (err) {
+      events({ type: 'run-error', message: err && err.message ? err.message : String(err) });
+      throw err;
+    }
+  }
+  if (cmd === 'app') return cmdApp(opts);
   if (cmd === 'detect') return cmdDetect(opts);
   if (cmd === 'list') return cmdList();
   if (cmd === 'help') {
