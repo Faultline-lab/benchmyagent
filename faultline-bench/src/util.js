@@ -99,17 +99,32 @@ function resolveLaunch(exePath, args) {
 
 function killTree(child, sync = false) {
   if (!child || child.exitCode !== null) return;
-  try {
-    // async by default: taskkill can take seconds and must not block other running agents.
-    // sync when exiting, so the tree is gone before we delete its working dir.
-    if (isWin) (sync ? spawnSync : spawn)('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    else process.kill(-child.pid, 'SIGKILL');
-  } catch {
+  const fallback = () => {
     try {
       child.kill('SIGKILL');
     } catch {
       /* already gone */
     }
+  };
+  try {
+    // async by default: taskkill can take seconds and must not block other running agents.
+    // sync when exiting, so the tree is gone before we delete its working dir.
+    if (isWin) {
+      const args = ['/pid', String(child.pid), '/T', '/F'];
+      if (sync) {
+        const r = spawnSync('taskkill', args, { stdio: 'ignore', windowsHide: true });
+        if (r.error || r.status !== 0) fallback();
+      } else {
+        const killer = spawn('taskkill', args, { stdio: 'ignore', windowsHide: true });
+        killer.on('error', fallback);
+        // Sandbox restrictions or an already-dead tree make taskkill exit non-zero.
+        killer.on('exit', (code) => {
+          if (code !== 0) fallback();
+        });
+      }
+    } else process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    fallback();
   }
 }
 

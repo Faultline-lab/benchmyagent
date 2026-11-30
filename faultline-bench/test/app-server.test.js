@@ -1,12 +1,13 @@
 'use strict';
 
-const { test, before, after, describe } = require('node:test');
+const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const { spawn } = require('node:child_process');
 const { start } = require('../src/app/server');
+const { killTree } = require('../src/util');
 const { loadScenarios } = require('../src/scenarios');
 
 const SCENARIO = loadScenarios()[0];
@@ -66,6 +67,9 @@ if (control.mode === 'stay') {
 } else if (control.mode === 'tree') {
   const grandchild = spawn(process.execPath, ['-e', 'setInterval(function(){}, 1000)'], { stdio: 'ignore', windowsHide: true });
   fs.writeFileSync(path.join(out, 'pids.json'), JSON.stringify({ child: process.pid, grandchild: grandchild.pid }));
+  setInterval(() => {}, 1000);
+} else if (control.mode === 'finish') {
+  write({ type: 'run-end', runId: path.basename(out) });
   setInterval(() => {}, 1000);
 } else if (control.mode === 'torn') {
   const fields = { type: 'attempt-end', agent: agents[0], scenario: scenarios[0], rep: 1, passed: true, category: 'pass', costUsd: 0.02, model: 'caf\\u00e9-1', effort: 'high', finished: 1, total };
@@ -205,6 +209,18 @@ function collectSse(pathname, { headers = {}, count = 1, timeoutMs = 8000 } = {}
   });
 }
 
+function openSse(pathname) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(server.url + pathname);
+    const req = http.get({ hostname: url.hostname, port: url.port, path: url.pathname, headers: {}, agent: false }, (res) => {
+      res.on('data', () => {});
+      res.on('error', () => {});
+      resolve({ req, res });
+    });
+    req.on('error', reject);
+  });
+}
+
 async function waitFor(fn, label, timeoutMs = 10000) {
   const until = Date.now() + timeoutMs;
   let last;
@@ -229,10 +245,8 @@ function alive(pid) {
   }
 }
 
-// Suite-scoped so the temporary PATH in before() cannot leak into tests from other
-// files if a runner ever loads this file in a shared process.
-describe('app server', () => {
-
+// test/index.js runs each test file in its own process, so the temporary PATH set in
+// before() cannot leak into another file's process.
 before(async () => {
   root = fs.mkdtempSync(path.join(__dirname, '.tmp-app-server-'));
   dataDir = path.join(root, 'runs');
@@ -462,12 +476,23 @@ test('serves agents, scenarios and the app shell with CSP and an injected token'
   const index = await request('/');
   assert.equal(index.status, 200);
   assert.match(index.headers['content-security-policy'], /default-src 'self'/);
+  assert.match(index.headers['content-security-policy'], /frame-ancestors 'none'/);
   assert.ok(!index.body.includes('__TOKEN__'));
   assert.ok(index.body.includes(`content="${server.token}"`));
 
   const app = await request('/app.js');
   assert.equal(app.status, 200);
   assert.match(app.headers['content-type'], /javascript/);
+});
+
+test('replaces the token in a case-variant index.html on case-insensitive disks, or 404s', async () => {
+  const res = await request('/INDEX.HTML');
+  if (res.status === 200) {
+    assert.ok(!res.body.includes('__TOKEN__'), 'case-variant index served the placeholder');
+    assert.ok(res.body.includes(`content="${server.token}"`));
+  } else {
+    assert.equal(res.status, 404);
+  }
 });
 
 test('rejects a foreign Host, missing token, foreign Origin and oversized bodies', async () => {
@@ -488,6 +513,45 @@ test('rejects a foreign Host, missing token, foreign Origin and oversized bodies
 
   const goodOrigin = await postJson('/api/runs', { agents: ['nope'] }, { origin: server.url });
   assert.equal(goodOrigin.status, 400);
+
+  // latin1 header bytes decode to 64 characters but 128 UTF-8 bytes; timingSafeEqual must not throw.
+  const nonAscii = await postJson('/api/runs', {}, { token: '\u00e9'.repeat(64) });
+  assert.equal(nonAscii.status, 403);
+});
+
+test('rejects an oversized body without waiting for the client to finish sending it', { timeout: 10000 }, async () => {
+  const response = await new Promise((resolve, reject) => {
+    const url = new URL(server.url + '/api/runs');
+    const req = http.request(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: url.pathname,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Faultline-Token': server.token,
+          'Content-Length': 200000,
+        },
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          req.destroy();
+          resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') });
+        });
+      }
+    );
+    req.on('error', reject);
+    req.write('x'.repeat(70000)); // deliberately never call end()
+    setTimeout(() => {
+      req.destroy();
+      reject(new Error('server waited for the whole request body'));
+    }, 5000).unref();
+  });
+  assert.equal(response.status, 413);
 });
 
 test('validates agents, scenarios, repeat, models and efforts', async () => {
@@ -587,6 +651,12 @@ test('returns 409 while a run is active and stop kills the whole child tree', as
   await waitFor(() => !alive(pids.child) && !alive(pids.grandchild), 'process tree to die', 15000);
   const detail = await getJson(`/api/runs/${id}`);
   assert.equal(detail.json.status, 'stopped');
+});
+
+test('killTree falls back to child.kill when the tree killer fails', () => {
+  let killed = 0;
+  killTree({ pid: 2147483647, exitCode: null, kill: () => { killed++; } }, true);
+  assert.equal(killed, 1);
 });
 
 test('recovers history: stale running runs become stopped and results-only folders appear', async () => {
@@ -778,6 +848,47 @@ test('keeps SSE Last-Event-ID correct across blank and malformed lines', async (
     resumed.events.map((e) => e.id),
     [3, 4, 5]
   );
+});
+
+test('caps concurrent event streams at 64', async () => {
+  const opened = [];
+  try {
+    for (let i = 0; i < 64; i++) opened.push(await openSse('/api/runs/older-run/events'));
+    const overflow = await new Promise((resolve, reject) => {
+      const url = new URL(server.url + '/api/runs/older-run/events');
+      const req = http.get({ hostname: url.hostname, port: url.port, path: url.pathname, agent: false }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      req.on('error', reject);
+      setTimeout(() => {
+        req.destroy();
+        resolve(-1); // an uncapped SSE stream never ends
+      }, 2000).unref();
+    });
+    assert.equal(overflow, 503);
+  } finally {
+    for (const { req } of opened) req.destroy();
+  }
+});
+
+test('stops polling the events file once a run is finished', async () => {
+  const eventsFile = path.join(dataDir, 'dirty-events', 'events.ndjson');
+  const openSync = fs.openSync;
+  let reads = 0;
+  fs.openSync = function (file, ...rest) {
+    if (file === eventsFile) reads++;
+    return openSync.call(this, file, ...rest);
+  };
+  try {
+    const stream = await collectSse('/api/runs/dirty-events/events', { count: 5 });
+    assert.equal(stream.timedOut, false);
+    const afterFirstRead = reads;
+    await delay(500);
+    assert.equal(reads, afterFirstRead, 'a finished run kept polling its events file');
+  } finally {
+    fs.openSync = openSync;
+  }
 });
 
 test('lists runs the CLI creates after the server has started', async () => {
@@ -1010,4 +1121,27 @@ test('close() stops the active run and persists it as stopped', async () => {
   assert.equal(run.status, 'stopped');
 });
 
+test('close() keeps a run done when its run-end already landed', async () => {
+  const closeDir = path.join(root, 'done-close-runs');
+  fs.mkdirSync(closeDir, { recursive: true });
+  fs.writeFileSync(path.join(closeDir, '.fake.json'), JSON.stringify({ mode: 'finish' }));
+  const third = await start({ port: 0, dir: closeDir, publicDir, cliPath, open: false });
+  let id;
+  try {
+    const created = await postJson(
+      '/api/runs',
+      { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 },
+      { token: third.token, base: third.url }
+    );
+    assert.equal(created.status, 201);
+    ({ id } = JSON.parse(created.body));
+    await waitFor(async () => {
+      const detail = await request(`/api/runs/${id}`, { base: third.url });
+      return JSON.parse(detail.body).status === 'done';
+    }, 'run-end before close');
+  } finally {
+    await third.close();
+  }
+  const run = JSON.parse(fs.readFileSync(path.join(closeDir, id, 'run.json'), 'utf8'));
+  assert.equal(run.status, 'done');
 });

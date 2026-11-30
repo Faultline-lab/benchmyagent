@@ -10,6 +10,7 @@ const { loadScenarios } = require('../scenarios');
 const { createStore, validRunId, EFFORT_LEVELS, readCompleteLines, lineOffset } = require('./runs');
 
 const MAX_BODY = 64 * 1024;
+const MAX_SSE_CLIENTS = 64;
 const MAX_MODEL = 128;
 const MAX_COMMENT = 2000;
 const MAX_NAME = 120;
@@ -65,6 +66,9 @@ function readBody(req, res, onBody) {
     if (size > MAX_BODY) {
       tooLarge = true;
       chunks.length = 0;
+      fail(res, 413, 'Request body is larger than 64 KB');
+      // Do not drain a body that may never end; close once the 413 is flushed.
+      res.once('finish', () => req.destroy());
       return;
     }
     chunks.push(chunk);
@@ -163,8 +167,9 @@ async function start(options = {}) {
       return false;
     }
     const given = req.headers['x-faultline-token'];
-    const ok =
-      typeof given === 'string' && given.length === token.length && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(token));
+    const a = typeof given === 'string' ? Buffer.from(given) : null;
+    const b = Buffer.from(token);
+    const ok = !!a && a.length === b.length && crypto.timingSafeEqual(a, b);
     if (!ok) {
       fail(res, 403, 'Missing or invalid X-Faultline-Token');
       return false;
@@ -268,11 +273,16 @@ async function start(options = {}) {
     const headers = {
       'Content-Type': contentType(real),
       'Content-Length': stat.size,
-      'Content-Security-Policy': "default-src 'self'",
+      'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'",
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
     };
-    if (relative === 'index.html' || real === path.join(root, 'index.html')) {
+    const indexFile = path.join(root, 'index.html');
+    const isIndex =
+      relative === 'index.html' ||
+      real === indexFile ||
+      (process.platform === 'win32' && (relative.toLowerCase() === 'index.html' || real.toLowerCase() === indexFile.toLowerCase()));
+    if (isIndex) {
       let text;
       try {
         text = fs.readFileSync(real, 'utf8');
@@ -333,6 +343,7 @@ async function start(options = {}) {
   function serveEvents(req, res, id) {
     if (req.method !== 'GET') return fail(res, 405, 'Method not allowed');
     if (!store.has(id)) return fail(res, 404, 'Unknown run');
+    if (clients.size >= MAX_SSE_CLIENTS) return fail(res, 503, 'Too many event streams');
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -346,6 +357,7 @@ async function start(options = {}) {
     let offset = startLine > 0 ? lineOffset(file, startLine) : 0;
     let lineNo = startLine;
     let closed = false;
+    let live = store.isRunning(id);
     let timer = null;
     const client = {
       end: () => {
@@ -372,10 +384,11 @@ async function start(options = {}) {
           const idNo = lineNo;
           lineNo += 1;
           if (line) res.write(`id: ${idNo}\ndata: ${line}\n\n`);
+          if (line.includes('"type":"run-end"') || line.includes('"type":"run-error"')) live = false;
         }
         offset = parsed.offset;
       }
-      if (!closed) timer = setTimeout(pump, 120);
+      if (!closed && live && store.isRunning(id)) timer = setTimeout(pump, 120);
     };
     pump();
   }

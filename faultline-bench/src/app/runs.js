@@ -565,8 +565,10 @@ function createStore({ dir, cliPath }) {
     clearInterval(state.timer);
     tail(state);
     stopTree(state.child);
-    state.run.status = 'stopped';
-    state.run.finishedAt = state.run.finishedAt || nowIso();
+    if (state.run.status === 'running') {
+      state.run.status = 'stopped';
+      state.run.finishedAt = state.run.finishedAt || nowIso();
+    }
     persist(state.id);
     if (state.log) state.log.end();
     state.settled = true;
@@ -639,6 +641,10 @@ function createStore({ dir, cliPath }) {
     isActive: () => {
       syncActive();
       return !!(active && active.run.status === 'running');
+    },
+    isRunning: (id) => {
+      const run = runs.get(id);
+      return !!run && run.status === 'running';
     },
     runDir: runDirOf,
     eventsFile: eventsFileOf,

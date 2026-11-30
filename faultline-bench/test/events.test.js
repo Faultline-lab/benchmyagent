@@ -107,6 +107,57 @@ test('events: ordered run-start, attempts for passing and failing built-ins, run
   }
 });
 
+test('events: attempt-end carries tokens and run-folder-relative files', () => {
+  const tmp = scratch();
+  const eventsFile = path.join(tmp, 'events.jsonl');
+  const out = path.join(tmp, 'out');
+  const code = 'console.log(JSON.stringify({tokens:{input:12,output:34}}))';
+  const r = cli([
+    'run',
+    '--agents',
+    'oracle,usage',
+    '--agent-cmd',
+    `usage=node -e ${code}`,
+    '--scenarios',
+    'pagination-off-by-one',
+    '--events',
+    eventsFile,
+    '--out',
+    out,
+    '--workdir',
+    tmp,
+    '--yes',
+    '--no-open',
+  ]);
+  assert.strictEqual(r.status, 0, r.stderr);
+
+  const ends = readEvents(eventsFile).filter((e) => e.type === 'attempt-end');
+  assert.strictEqual(ends.length, 2);
+  for (const e of ends) {
+    assert.deepStrictEqual(Object.keys(e.tokens).sort(), ['input', 'output']);
+    assert.deepStrictEqual(Object.keys(e.files).sort(), ['diff', 'log', 'render']);
+    for (const kind of ['log', 'diff']) {
+      assert.strictEqual(typeof e.files[kind], 'string', `${kind} path for ${e.agent}`);
+      assert.ok(!path.isAbsolute(e.files[kind]), `${kind} path must be relative to the run folder`);
+      assert.ok(!e.files[kind].includes('\\'), `${kind} path must use forward slashes`);
+      assert.ok(fs.existsSync(path.join(out, e.files[kind])), `${kind} file missing for ${e.agent}`);
+    }
+    assert.strictEqual(e.files.render, null);
+    assert.ok(e.tokens.input === null || typeof e.tokens.input === 'number');
+    assert.ok(e.tokens.output === null || typeof e.tokens.output === 'number');
+  }
+  const oracle = ends.find((e) => e.agent === 'oracle');
+  assert.deepStrictEqual(oracle.tokens, { input: null, output: null });
+
+  // The usage adapter prints a token block; the event must mirror what the attempt recorded.
+  const usage = ends.find((e) => e.agent === 'usage');
+  const report = JSON.parse(fs.readFileSync(path.join(out, 'results.json'), 'utf8'));
+  const attempt = report.attempts.find((a) => a.agent === 'usage');
+  assert.equal(typeof usage.tokens.input, 'number');
+  assert.equal(typeof usage.tokens.output, 'number');
+  assert.deepStrictEqual(usage.tokens, { input: attempt.usage.inputTokens, output: attempt.usage.outputTokens });
+});
+
 test('events: an unwritable events path never fails the run', () => {
   const tmp = scratch();
   const eventsFile = path.join(tmp, 'events-dir');

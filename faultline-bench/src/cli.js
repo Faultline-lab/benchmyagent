@@ -384,6 +384,8 @@ async function cmdRun(opts, events = () => {}) {
         durationMs: r.durationMs,
         tests: { passed: r.tests.passed, total: r.tests.total },
         costUsd: r.usage.costUsd,
+        tokens: { input: r.usage.inputTokens ?? null, output: r.usage.outputTokens ?? null },
+        files: { log: r.files.log ?? null, diff: r.files.diff ?? null, render: r.files.render ?? null },
         model: r.model,
         effort: r.effort,
         finished: ev.finished,
