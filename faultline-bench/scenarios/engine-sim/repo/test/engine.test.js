@@ -7,6 +7,7 @@ const {
   DEFAULT_STATE,
   pistonPosition,
   volume,
+  torque,
   simulateCycle,
   netWorkPerCycle,
 } = require('../src/engine');
@@ -26,4 +27,9 @@ test('cycle produces positive net work', () => {
   const samples = simulateCycle(DEFAULT_GEOM, DEFAULT_STATE, 1);
   const work = netWorkPerCycle(samples);
   assert.ok(work > 0, `expected positive net work, got ${work}`);
+});
+
+test('torque resists compression and drives power stroke', () => {
+  assert.ok(torque(270, DEFAULT_GEOM, DEFAULT_STATE) < 0, 'expected negative torque during compression');
+  assert.ok(torque(450, DEFAULT_GEOM, DEFAULT_STATE) > 0, 'expected positive torque during power');
 });
