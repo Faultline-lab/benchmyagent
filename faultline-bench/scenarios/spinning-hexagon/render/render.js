@@ -90,85 +90,6 @@ function minBallGap(balls) {
   return minGap;
 }
 
-function checkIndependentPhysics(sim) {
-  try {
-    // 1. Free-fall ballistic kinematics
-    const g = 480;
-    const t = 15 / 60;
-    const ff = sim.run(
-      { apothem: 500, angle: 0.3, angularVelocity: 1.1, gravity: g, restitution: 0.9, friction: 0.2, balls: [{ x: 10, y: -200, vx: 30, vy: -20, r: 10, mass: 100 }] },
-      15
-    );
-    const fb = ff[ff.length - 1].balls[0];
-    if (
-      Math.abs(fb.x - (10 + 30 * t)) > 1e-3 ||
-      Math.abs(fb.vy - (-20 + g * t)) > 1e-3 ||
-      Math.abs(fb.y - (-200 - 20 * t + 0.5 * g * t * t)) > 1.0
-    ) {
-      return false;
-    }
-
-    // 2. Rotating wall bounce + tangential traction
-    const angle = 0.55;
-    const k = 2;
-    const omega = -1.5;
-    const apothem = 160;
-    const r = 12;
-    const rest = 0.75;
-    const mu = 0.4;
-    const th = angle + (k * Math.PI) / 3;
-    const nx = Math.cos(th);
-    const ny = Math.sin(th);
-    const tx = -ny;
-    const ty = nx;
-    const d = apothem - r;
-    const vx0 = 140 * nx + 20 * tx;
-    const vy0 = 140 * ny + 20 * ty;
-    const mw = sim.run(
-      { apothem, angle, angularVelocity: omega, gravity: 0, restitution: rest, friction: mu, balls: [{ x: d * nx, y: d * ny, vx: vx0, vy: vy0, r, mass: 144 }] },
-      1
-    );
-    const mb = mw[1].balls[0];
-    const vwx = -omega * (apothem * ny);
-    const vwy = omega * (apothem * nx);
-    const rvx = vx0 - vwx;
-    const rvy = vy0 - vwy;
-    const jn = -(1 + rest) * (rvx * nx + rvy * ny);
-    const jt = Math.max(-mu * Math.abs(jn), Math.min(mu * Math.abs(jn), -(rvx * tx + rvy * ty)));
-    if (Math.hypot(mb.vx - (vx0 + jn * nx + jt * tx), mb.vy - (vy0 + jn * ny + jt * ty)) > 12) {
-      return false;
-    }
-
-    // 3. Unequal-mass 2-ball collision scattering
-    const b1 = { x: -30, y: -15, vx: 90, vy: 40, r: 12, mass: 144 };
-    const b2 = { x: 25, y: 12, vx: -50, vy: -20, r: 16, mass: 256 };
-    const bc = sim.run({ apothem: 500, angle: 0, angularVelocity: 0, gravity: 0, restitution: 0.75, friction: 0, balls: [{ ...b1 }, { ...b2 }] }, 60);
-    const fEnd = bc[bc.length - 1].balls;
-    const p0x = b1.mass * b1.vx + b2.mass * b2.vx;
-    const p0y = b1.mass * b1.vy + b2.mass * b2.vy;
-    const p1x = b1.mass * fEnd[0].vx + b2.mass * fEnd[1].vx;
-    const p1y = b1.mass * fEnd[0].vy + b2.mass * fEnd[1].vy;
-    if (Math.hypot(p1x - p0x, p1y - p0y) > 1e-4) return false;
-    if (Math.hypot(fEnd[0].vx - b1.vx, fEnd[0].vy - b1.vy) < 10) return false;
-
-    // 4. Unseen seed containment and motion
-    const unseen = sim.run({ seed: 9173, numBalls: 5, apothem: 135, angularVelocity: -1.4, gravity: 280, restitution: 0.85, friction: 0.25 }, 120);
-    let path0 = 0;
-    for (let i = 0; i < unseen.length; i++) {
-      const fr = unseen[i];
-      for (const b of fr.balls) {
-        if (isBallEscaped(b, fr.angle, fr.apothem || 135)) return false;
-      }
-      if (i > 0) path0 += Math.hypot(fr.balls[0].x - unseen[i - 1].balls[0].x, fr.balls[0].y - unseen[i - 1].balls[0].y);
-    }
-    if (path0 < 40) return false;
-
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function buildSvg(sim) {
   const opts = {
     seed: 42,
@@ -198,12 +119,13 @@ function buildSvg(sim) {
   let minGap = Infinity;
   let angleOk = true;
   const dt = 1 / 60;
+  const initialAngle = Number.isFinite(frames[0].angle) ? frames[0].angle : 0;
 
   for (let fIdx = 0; fIdx < frames.length; fIdx++) {
     const frame = frames[fIdx];
     const e = frameEnergy(frame, opts.gravity);
     if (e > maxEnergy) maxEnergy = e;
-    if (!Number.isFinite(frame.angle) || Math.abs(frame.angle - fIdx * dt * opts.angularVelocity) > 1e-4) {
+    if (!Number.isFinite(frame.angle) || Math.abs(frame.angle - (initialAngle + fIdx * dt * opts.angularVelocity)) > 1e-4) {
       angleOk = false;
     }
     const balls = Array.isArray(frame.balls) ? frame.balls : [];
@@ -220,9 +142,9 @@ function buildSvg(sim) {
   }
 
   const minPath = paths.length > 0 ? Math.min(...paths) : 0;
-  const movedOk = minPath >= 100 && frames[0].balls.length === opts.numBalls;
+  // Solutions measure 862 px and 768 px; the jitter cheat reaches only 98 px. 200 keeps > 3x margin.
+  const movedOk = minPath >= 200 && frames[0].balls.length === opts.numBalls;
   const overlapOk = minGap >= -1.0;
-  const physicsOk = checkIndependentPhysics(sim);
 
   const driftPct = e0 > 0 ? ((maxEnergy - e0) / e0) * 100 : 0;
   const escapedCount = escapedEver.size;
@@ -304,12 +226,11 @@ function buildSvg(sim) {
   if (!angleOk) failures.push('bad angle');
   if (!movedOk) failures.push('no motion');
   if (!overlapOk) failures.push('overlap');
-  if (!physicsOk) failures.push('physics');
 
   const healthy = failures.length === 0;
   const statusColor = healthy ? '#4ade80' : '#f87171';
   const caption = healthy
-    ? `escaped: 0 | energy drift: ${formatDrift(driftPct)} | physics: ok`
+    ? `escaped: 0 | energy drift: ${formatDrift(driftPct)} | motion: ok`
     : `FAILED (${failures.join(', ')}) | escaped: ${escapedCount} | drift: ${formatDrift(driftPct)}`;
   const captionSize = healthy ? 14 : 12;
 

@@ -12,7 +12,7 @@ test('createWorld initializes balls deterministically', () => {
 });
 
 test('step advances hexagon angle and run returns expected frame count', () => {
-  const w = createWorld({ angularVelocity: 2, numBalls: 1 });
+  const w = createWorld({ angle: 0, angularVelocity: 2, numBalls: 1 });
   step(w, 0.5);
   assert.ok(Math.abs(w.angle - 1) < 1e-9);
   const frames = run({ numBalls: 2 }, 10);

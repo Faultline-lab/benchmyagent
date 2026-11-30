@@ -319,11 +319,14 @@ test('pairwise ball collisions satisfy momentum conservation and independent sca
     const p1 = totalMomentum(w.balls);
     const k1 = totalKinetic(w.balls);
 
+    // Solution momentum error is ~4e-12; 1e-6 leaves a > 2e5x margin.
     assert.ok(Math.hypot(p1.px - p0.px, p1.py - p0.py) < 1e-6, 'momentum not conserved');
     if (restitution === 1) {
+      // Solution relative energy change is 0 (elastic); 1e-6 leaves a large margin.
       assert.ok(Math.abs(k1 - k0) / k0 < 1e-6, `elastic collision energy changed: ${k0} -> ${k1}`);
     } else {
-      assert.ok(k1 < k0 * 0.85, `inelastic collision did not dissipate energy: ${k0} -> ${k1}`);
+      // Both implementations measure k1/k0 = 0.568; requiring 10% loss gives > 4x margin.
+      assert.ok(k1 < k0 * 0.9, `inelastic collision did not dissipate energy: ${k0} -> ${k1}`);
     }
 
     const rx = b2.x - b1.x;
@@ -368,9 +371,12 @@ test('pairwise ball collisions satisfy momentum conservation and independent sca
     for (let i = 0; i < 60; i++) step(w, 1 / 60);
     const p1 = totalMomentum(w.balls);
     const k1 = totalKinetic(w.balls);
+    // Solution momentum error is ~4e-12; 1e-6 leaves a > 2e5x margin.
     assert.ok(Math.hypot(p1.px - p0.px, p1.py - p0.py) < 1e-6);
+    // Solution relative energy change is 0 (elastic); 1e-5 leaves a large margin.
     assert.ok(Math.abs(k1 - k0) / k0 < 1e-5);
-    assert.ok(minBallGap(w.balls) >= -0.1);
+    // Solution cluster gap is +7.5 px; worst dense-config overlap is 0.066 px. 0.5 gives > 7x margin.
+    assert.ok(minBallGap(w.balls) >= -0.5);
     const totalDeltaV = w.balls.reduce((s, b, idx) => s + Math.hypot(b.vx - cluster[idx].vx, b.vy - cluster[idx].vy), 0);
     assert.ok(totalDeltaV > 100, `cluster collisions did not alter velocities (deltaV=${totalDeltaV})`);
   }
@@ -384,7 +390,8 @@ test('zero-spin mechanical energy obeys restitution and spin direction transfers
       const e0 = totalEnergy(frames[0], gravity);
       for (let f = 1; f < frames.length; f++) {
         const e = totalEnergy(frames[f], gravity);
-        assert.ok(e <= e0 * 1.01, `seed=${seed} restitution=${restitution} frame=${f}: ${e} > 1.01 * ${e0}`);
+        // Solution max ratio is 1.000; velocity-Verlet + projection measures 1.014, so 1.05 gives > 3x margin.
+        assert.ok(e <= e0 * 1.05, `seed=${seed} restitution=${restitution} frame=${f}: ${e} > 1.05 * ${e0}`);
       }
       assert.ok(minPathLength(frames) > 100, `seed=${seed} restitution=${restitution}: frozen`);
       if (restitution === 0.75) {
@@ -394,17 +401,23 @@ test('zero-spin mechanical energy obeys restitution and spin direction transfers
     }
   }
 
-  const meanAngMom = (angularVelocity) => {
+  // Normalise by total ball mass so any positive mass convention is accepted.
+  const meanAngMomPerMass = (angularVelocity) => {
     const frames = run({ seed: 619, numBalls: 6, apothem: 150, angularVelocity, gravity: 300, restitution: 0.85, friction: 0.35 }, 600);
     let sum = 0;
+    let totalMass = 0;
     for (let f = 400; f < frames.length; f++) {
-      for (const b of frames[f].balls) sum += b.mass * (b.x * b.vy - b.y * b.vx);
+      for (const b of frames[f].balls) {
+        sum += b.mass * (b.x * b.vy - b.y * b.vx);
+        totalMass += b.mass;
+      }
     }
-    return sum / 201;
+    return sum / totalMass;
   };
 
-  const posL = meanAngMom(2.2);
-  const negL = meanAngMom(-2.2);
-  assert.ok(posL > 1e6, `expected positive angular momentum for +spin, got ${posL}`);
-  assert.ok(negL < -1e6, `expected negative angular momentum for -spin, got ${negL}`);
+  const posL = meanAngMomPerMass(2.2);
+  const negL = meanAngMomPerMass(-2.2);
+  // Solution measures ~4.7e4 and ~-5.0e4 px^2/s; 1e4 gives > 4x margin.
+  assert.ok(posL > 1e4, `expected positive angular momentum per mass for +spin, got ${posL}`);
+  assert.ok(negL < -1e4, `expected negative angular momentum per mass for -spin, got ${negL}`);
 });
