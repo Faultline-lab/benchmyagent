@@ -1,0 +1,2354 @@
+import {
+  CATEGORY_LABELS,
+  EFFORT_LEVELS,
+  attemptKey,
+  buildLeaderboard,
+  buildMatrix,
+  buildRunHash,
+  compareColumns,
+  createLiveRunState,
+  exportMatrixCsv,
+  exportMatrixJson,
+  filterMatrix,
+  fmtCost,
+  fmtDate,
+  fmtDuration,
+  fmtPct,
+  fmtTokens,
+  hydrateRun,
+  parseDiffLines,
+  parseHash,
+  parseRunParams,
+  reduceRunEvent,
+  sortLeaderboard,
+  sortMatrixRows,
+  sortRuns,
+} from './lib.js';
+import {
+  renderHeadToHeadChart,
+  renderPassRateChart,
+  renderTimeDistChart,
+} from './charts.js';
+
+const mainEl = document.getElementById('main');
+const liveStatusEl = document.getElementById('live-status');
+const connBanner = document.getElementById('conn-banner');
+const connBannerText = document.getElementById('conn-banner-text');
+const connRetryBtn = document.getElementById('conn-retry-btn');
+const themeSelect = document.getElementById('theme-select');
+const runPickerBtn = document.getElementById('run-picker-btn');
+
+const cellDialog = document.getElementById('cell-dialog');
+const cellDialogTitle = document.getElementById('cell-dialog-title');
+const cellDialogSub = document.getElementById('cell-dialog-sub');
+const cellDialogTabs = document.getElementById('cell-dialog-tabs');
+const cellDialogBody = document.getElementById('cell-dialog-body');
+const cellDialogClose = document.getElementById('cell-dialog-close');
+const repPrevBtn = document.getElementById('rep-prev-btn');
+const repNextBtn = document.getElementById('rep-next-btn');
+const repLabel = document.getElementById('rep-label');
+const noteForm = document.getElementById('cell-note-form');
+const noteUpBtn = document.getElementById('note-up-btn');
+const noteDownBtn = document.getElementById('note-down-btn');
+const noteCommentInput = document.getElementById('note-comment');
+const noteSaveBtn = document.getElementById('note-save-btn');
+const noteStatus = document.getElementById('note-status');
+
+const pickerDialog = document.getElementById('picker-dialog');
+const pickerCloseBtn = document.getElementById('picker-close-btn');
+const pickerSearchInput = document.getElementById('picker-search');
+const pickerListEl = document.getElementById('picker-list');
+
+const confirmDialog = document.getElementById('confirm-dialog');
+const confirmBody = document.getElementById('confirm-dialog-body');
+const confirmCancelBtn = document.getElementById('confirm-cancel-btn');
+const confirmOkBtn = document.getElementById('confirm-ok-btn');
+
+let activeCleanup = null;
+let dialogContext = null;
+
+// ---------- DOM & API Helpers ----------
+
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === 'className') el.className = String(v);
+      else if (k === 'textContent') el.textContent = String(v);
+      else if (k === 'disabled' || k === 'checked' || k === 'selected' || k === 'hidden' || k === 'open') {
+        if (v) el.setAttribute(k, '');
+        el[k] = Boolean(v);
+      } else if (k.startsWith('on') && typeof v === 'function') {
+        el.addEventListener(k.slice(2).toLowerCase(), v);
+      } else {
+        el.setAttribute(k, String(v));
+      }
+    }
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;
+    if (typeof child === 'string' || typeof child === 'number') {
+      el.append(document.createTextNode(String(child)));
+    } else {
+      el.append(child);
+    }
+  }
+  return el;
+}
+
+function getToken() {
+  return document.querySelector('meta[name="faultline-token"]')?.getAttribute('content') || '';
+}
+
+function setConnError(message) {
+  if (!message) {
+    connBanner.hidden = true;
+    return;
+  }
+  connBannerText.textContent = message;
+  connBanner.hidden = false;
+}
+
+function announce(text) {
+  liveStatusEl.textContent = text;
+}
+
+async function apiGet(url) {
+  let res;
+  try {
+    res = await fetch(url, { headers: { Accept: 'application/json' } });
+  } catch {
+    setConnError('Connection to local server lost. Check that "faultline app" is running.');
+    throw new Error('Server unreachable');
+  }
+  setConnError(null);
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const err = new Error((data && data.error) || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+async function apiPost(url, body) {
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Faultline-Token': getToken(),
+      },
+      body: JSON.stringify(body || {}),
+    });
+  } catch {
+    setConnError('Connection to local server lost. Check that "faultline app" is running.');
+    throw new Error('Server unreachable');
+  }
+  setConnError(null);
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const err = new Error((data && data.error) || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+async function apiText(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to load file (${res.status})`);
+  return res.text();
+}
+
+function runFileUrl(runId, relPath) {
+  const safeSegs = String(relPath || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((s) => s && s !== '.' && s !== '..')
+    .map((s) => encodeURIComponent(s));
+  return `/api/runs/${encodeURIComponent(runId)}/files/${safeSegs.join('/')}`;
+}
+
+function statusPill(status) {
+  const cls =
+    status === 'done' || status === 'passed'
+      ? 'pill ok'
+      : status === 'failed' || status === 'stopped'
+        ? 'pill bad'
+        : status === 'running'
+          ? 'pill accent'
+          : 'pill';
+  return h('span', { className: cls }, status || 'unknown');
+}
+
+function downloadText(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = h('a', { href: url, download: filename });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function showStateBox(title, body, actionEl = null) {
+  mainEl.replaceChildren(
+    h(
+      'div',
+      { className: 'empty-box' },
+      h('h2', { textContent: title }),
+      body ? h('p', { className: 'muted', textContent: body }) : null,
+      actionEl
+    )
+  );
+}
+
+function openConfirm(title, message, okLabel, onConfirm) {
+  document.getElementById('confirm-dialog-title').textContent = title;
+  confirmBody.textContent = message;
+  confirmOkBtn.textContent = okLabel;
+  const onOk = async () => {
+    cleanup();
+    confirmDialog.close();
+    await onConfirm();
+  };
+  const onCancel = () => {
+    cleanup();
+    confirmDialog.close();
+  };
+  const cleanup = () => {
+    confirmOkBtn.removeEventListener('click', onOk);
+    confirmCancelBtn.removeEventListener('click', onCancel);
+  };
+  confirmOkBtn.addEventListener('click', onOk);
+  confirmCancelBtn.addEventListener('click', onCancel);
+  confirmDialog.showModal();
+}
+
+// ---------- Theme ----------
+
+function applyTheme(mode) {
+  const root = document.documentElement;
+  if (mode === 'light' || mode === 'dark') {
+    root.setAttribute('data-theme', mode);
+  } else {
+    root.removeAttribute('data-theme');
+  }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    const dark =
+      mode === 'dark' ||
+      (mode === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    meta.setAttribute('content', dark ? '#0c0c0e' : '#f7f7f8');
+  }
+}
+
+function initTheme() {
+  let saved = 'auto';
+  try {
+    saved = localStorage.getItem('faultline-theme') || 'auto';
+  } catch {
+    /* ignore storage failures */
+  }
+  themeSelect.value = saved;
+  applyTheme(saved);
+  themeSelect.addEventListener('change', () => {
+    const val = themeSelect.value;
+    try {
+      localStorage.setItem('faultline-theme', val);
+    } catch {
+      /* ignore */
+    }
+    applyTheme(val);
+  });
+}
+
+// ---------- Global Run Switcher (Ctrl/Cmd+K) ----------
+
+async function openRunPicker() {
+  pickerSearchInput.value = '';
+  pickerListEl.replaceChildren(h('li', { className: 'muted', textContent: 'Loading runs…' }));
+  pickerDialog.showModal();
+  pickerSearchInput.focus();
+
+  let runs = [];
+  try {
+    runs = await apiGet('/api/runs');
+  } catch (err) {
+    pickerListEl.replaceChildren(h('li', { className: 'error-inline', textContent: err.message }));
+    return;
+  }
+
+  const renderItems = (q) => {
+    const needle = String(q || '').trim().toLowerCase();
+    const filtered = (runs || []).filter((r) => {
+      if (!needle) return true;
+      const hay = `${r.id} ${r.name || ''} ${r.status} ${(r.agents || []).map((a) => a.name || a.id).join(' ')}`.toLowerCase();
+      return hay.includes(needle);
+    });
+    if (!filtered.length) {
+      pickerListEl.replaceChildren(h('li', { className: 'muted', textContent: 'No matching runs.' }));
+      return;
+    }
+    pickerListEl.replaceChildren(
+      ...filtered.map((r) =>
+        h(
+          'li',
+          {},
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'picker-item',
+              onClick: () => {
+                pickerDialog.close();
+                window.location.hash = `#/runs/${encodeURIComponent(r.id)}`;
+              },
+            },
+            h(
+              'span',
+              {},
+              h('strong', { textContent: r.name || r.id }),
+              r.name ? h('span', { className: 'muted mono', textContent: ` · ${r.id}` }) : null
+            ),
+            statusPill(r.status)
+          )
+        )
+      )
+    );
+  };
+
+  renderItems('');
+  pickerSearchInput.oninput = () => renderItems(pickerSearchInput.value);
+  pickerSearchInput.onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      const first = pickerListEl.querySelector('.picker-item');
+      if (first) first.click();
+    }
+  };
+}
+
+runPickerBtn.addEventListener('click', openRunPicker);
+pickerCloseBtn.addEventListener('click', () => pickerDialog.close());
+
+window.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    if (pickerDialog.open) pickerDialog.close();
+    else openRunPicker();
+  }
+});
+
+// ---------- Route 1: #/runs ----------
+
+async function renderRunsList() {
+  showStateBox('Loading runs…', 'Fetching benchmark history from the local server.');
+  let runs;
+  try {
+    runs = await apiGet('/api/runs');
+  } catch (err) {
+    showStateBox(
+      'Unable to load runs',
+      err.message,
+      h('button', { type: 'button', className: 'btn btn-primary', onClick: renderRunsList }, 'Retry')
+    );
+    return;
+  }
+
+  let query = '';
+  let sortKey = 'startedAt';
+  let sortDir = 'desc';
+  const selectedForCompare = new Set();
+  let timer = null;
+
+  const draw = () => {
+    const filtered = (runs || []).filter((r) => {
+      if (!query.trim()) return true;
+      const needle = query.trim().toLowerCase();
+      const hay = `${r.id} ${r.name || ''} ${r.status} ${(r.agents || []).map((a) => `${a.name} ${a.id} ${a.model || ''}`).join(' ')}`.toLowerCase();
+      return hay.includes(needle);
+    });
+    const sorted = sortRuns(filtered, sortKey, sortDir);
+
+    const cmpBtn = h(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn-sm',
+        disabled: selectedForCompare.size < 2,
+        onClick: () => {
+          window.location.hash = `#/compare?ids=${[...selectedForCompare].map(encodeURIComponent).join(',')}`;
+        },
+      },
+      `Compare Selected (${selectedForCompare.size})`
+    );
+
+    const head = h(
+      'div',
+      { className: 'page-head' },
+      h('h1', { textContent: 'Benchmark Runs' }),
+      h(
+        'div',
+        { className: 'page-actions' },
+        h('label', { className: 'sr-only', for: 'runs-filter-input' }, 'Filter runs'),
+        h('input', {
+          id: 'runs-filter-input',
+          type: 'search',
+          autocomplete: 'off',
+          spellcheck: 'false',
+          placeholder: 'Filter runs by name, agent, status…',
+          value: query,
+          onInput: (e) => {
+            const pos = e.target.selectionStart;
+            query = e.target.value;
+            draw();
+            const inp = document.getElementById('runs-filter-input');
+            if (inp) {
+              inp.focus();
+              if (pos != null) inp.setSelectionRange(pos, pos);
+            }
+          },
+        }),
+        cmpBtn,
+        h('a', { href: '#/new', className: 'btn btn-primary btn-sm' }, 'New Run')
+      )
+    );
+
+    if (!runs.length) {
+      mainEl.replaceChildren(
+        head,
+        h(
+          'div',
+          { className: 'empty-box' },
+          h('h2', { textContent: 'No runs recorded yet' }),
+          h('p', { className: 'muted', textContent: 'Configure agents and tasks to start your first local benchmark.' }),
+          h('a', { href: '#/new', className: 'btn btn-primary' }, 'Create First Run')
+        )
+      );
+      return;
+    }
+
+    const thSort = (label, key) => {
+      const active = sortKey === key;
+      const arrow = active ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '';
+      return h(
+        'th',
+        { 'aria-sort': active ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'sort-btn',
+            onClick: () => {
+              if (sortKey === key) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+              else {
+                sortKey = key;
+                sortDir = key === 'name' || key === 'status' ? 'asc' : 'desc';
+              }
+              draw();
+            },
+          },
+          `${label}${arrow}`
+        )
+      );
+    };
+
+    const tbody = h(
+      'tbody',
+      {},
+      ...sorted.map((r) => {
+        const solveRate = r.attempts ? r.passed / r.attempts : null;
+        const agentsSummary = (r.agents || [])
+          .map((a) => `${a.name || a.id}${a.model ? ` (${a.model})` : ''}`)
+          .join(', ');
+        const durMs = r.finishedAt && r.startedAt ? Date.parse(r.finishedAt) - Date.parse(r.startedAt) : null;
+        return h(
+          'tr',
+          {},
+          h(
+            'td',
+            {},
+            h('input', {
+              type: 'checkbox',
+              'aria-label': `Select ${r.name || r.id} for compare`,
+              checked: selectedForCompare.has(r.id),
+              onChange: (e) => {
+                if (e.target.checked) selectedForCompare.add(r.id);
+                else selectedForCompare.delete(r.id);
+                cmpBtn.disabled = selectedForCompare.size < 2;
+                cmpBtn.textContent = `Compare Selected (${selectedForCompare.size})`;
+              },
+            })
+          ),
+          h(
+            'td',
+            {},
+            h('a', { href: `#/runs/${encodeURIComponent(r.id)}` }, h('strong', { textContent: r.name || r.id })),
+            r.name ? h('div', { className: 'muted mono', textContent: r.id }) : null
+          ),
+          h('td', {}, statusPill(r.status)),
+          h('td', {}, agentsSummary || '—'),
+          h('td', { className: 'tabular' }, `${(r.scenarios || []).length} × ${r.repeat || 1}`),
+          h(
+            'td',
+            { className: 'tabular' },
+            r.status === 'running'
+              ? `${r.finished || 0}/${r.total || r.attempts || 0} done`
+              : `${r.passed || 0}/${r.attempts || 0} (${fmtPct(solveRate)})`
+          ),
+          h('td', { className: 'tabular' }, typeof r.costUsd === 'number' ? fmtCost(r.costUsd) : 'not reported'),
+          h('td', { className: 'tabular' }, fmtDate(r.startedAt)),
+          h('td', { className: 'tabular' }, fmtDuration(durMs))
+        );
+      })
+    );
+
+    mainEl.replaceChildren(
+      head,
+      h(
+        'div',
+        { className: 'table-scroll' },
+        h(
+          'table',
+          { className: 'data-table' },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              h('th', { scope: 'col' }, 'Cmp'),
+              thSort('Run', 'name'),
+              thSort('Status', 'status'),
+              h('th', { scope: 'col' }, 'Agents'),
+              h('th', { scope: 'col' }, 'Tasks'),
+              thSort('Solved', 'solveRate'),
+              thSort('Cost', 'costUsd'),
+              thSort('Started', 'startedAt'),
+              h('th', { scope: 'col' }, 'Duration')
+            )
+          ),
+          tbody
+        )
+      )
+    );
+  };
+
+  draw();
+
+  if (runs.some((r) => r.status === 'running')) {
+    timer = setInterval(async () => {
+      try {
+        runs = await apiGet('/api/runs');
+        draw();
+        if (!runs.some((r) => r.status === 'running')) clearInterval(timer);
+      } catch {
+        /* banner already notifies user */
+      }
+    }, 3000);
+  }
+  return () => {
+    if (timer) clearInterval(timer);
+  };
+}
+
+// ---------- Route 2: #/new ----------
+
+async function renderNewRun() {
+  showStateBox('Loading configuration…', 'Detecting installed agents and benchmark scenarios.');
+  let agents, scenarios;
+  try {
+    [agents, scenarios] = await Promise.all([apiGet('/api/agents'), apiGet('/api/scenarios')]);
+  } catch (err) {
+    showStateBox(
+      'Unable to load agents or scenarios',
+      err.message,
+      h('button', { type: 'button', className: 'btn btn-primary', onClick: renderNewRun }, 'Retry')
+    );
+    return;
+  }
+
+  const selectedAgents = new Set(agents.filter((a) => !a.builtin && a.installed !== false).map((a) => a.id));
+  const models = {};
+  const efforts = {};
+  let suiteFilter = 'quick';
+  const selectedScenarios = new Set(
+    scenarios.filter((s) => (s.suites || []).includes('quick')).map((s) => s.id)
+  );
+  if (!selectedScenarios.size && scenarios.length) {
+    scenarios.forEach((s) => selectedScenarios.add(s.id));
+    suiteFilter = 'all';
+  }
+  let repeat = 1;
+  let timeoutSec = '';
+  let submitError = null;
+  let submitting = false;
+
+  const draw = () => {
+    const visibleScenarios =
+      suiteFilter === 'all'
+        ? scenarios
+        : scenarios.filter((s) => (s.suites || []).includes(suiteFilter));
+
+    const realSelected = agents.some((a) => !a.builtin && selectedAgents.has(a.id));
+    const totalAttempts = selectedAgents.size * selectedScenarios.size * (Number(repeat) || 1);
+
+    const agentRows = agents.map((ag) => {
+      const checked = selectedAgents.has(ag.id);
+      const cbId = `ag-cb-${ag.id}`;
+      const modelId = `ag-model-${ag.id}`;
+      const effortId = `ag-effort-${ag.id}`;
+      return h(
+        'div',
+        { className: 'agent-row' },
+        h('input', {
+          id: cbId,
+          type: 'checkbox',
+          checked,
+          onChange: (e) => {
+            if (e.target.checked) selectedAgents.add(ag.id);
+            else selectedAgents.delete(ag.id);
+            draw();
+          },
+        }),
+        h(
+          'div',
+          {},
+          h(
+            'label',
+            { for: cbId },
+            h('strong', { textContent: ag.name || ag.id }),
+            ag.version ? h('span', { className: 'muted mono', textContent: ` ${ag.version}` }) : null,
+            ag.builtin ? h('span', { className: 'pill', textContent: ' built-in' }) : null
+          ),
+          !ag.builtin
+            ? h(
+                'div',
+                { className: 'agent-config' },
+                h('label', { className: 'sr-only', for: modelId }, `Model for ${ag.name}`),
+                h('input', {
+                  id: modelId,
+                  type: 'text',
+                  autocomplete: 'off',
+                  spellcheck: 'false',
+                  placeholder: 'Default model…',
+                  disabled: !checked,
+                  value: models[ag.id] || '',
+                  onInput: (e) => {
+                    models[ag.id] = e.target.value;
+                  },
+                }),
+                h('label', { className: 'sr-only', for: effortId }, `Effort for ${ag.name}`),
+                h(
+                  'select',
+                  {
+                    id: effortId,
+                    className: 'compact-select',
+                    disabled: !checked || !ag.supportsEffort,
+                    title: ag.supportsEffort ? 'Reasoning effort' : 'Effort flag not supported by this CLI',
+                    onChange: (e) => {
+                      efforts[ag.id] = e.target.value;
+                    },
+                  },
+                  h('option', { value: '', selected: !efforts[ag.id] }, ag.supportsEffort ? 'Effort: default' : 'Effort: unsupported'),
+                  ...EFFORT_LEVELS.map((lvl) =>
+                    h('option', { value: lvl, selected: efforts[ag.id] === lvl }, `Effort: ${lvl}`)
+                  )
+                )
+              )
+            : null
+        )
+      );
+    });
+
+    const suites = ['all', ...new Set(scenarios.flatMap((s) => s.suites || []))];
+    const suiteBtns = suites.map((su) =>
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-sm',
+          'aria-pressed': suiteFilter === su,
+          onClick: () => {
+            suiteFilter = su;
+            selectedScenarios.clear();
+            const matching = su === 'all' ? scenarios : scenarios.filter((s) => (s.suites || []).includes(su));
+            matching.forEach((s) => selectedScenarios.add(s.id));
+            draw();
+          },
+        },
+        su === 'all' ? 'All Suites' : su
+      )
+    );
+
+    const scenarioRows = visibleScenarios.map((sc) => {
+      const cbId = `sc-cb-${sc.id}`;
+      return h(
+        'div',
+        { className: 'scenario-item' },
+        h('input', {
+          id: cbId,
+          type: 'checkbox',
+          checked: selectedScenarios.has(sc.id),
+          onChange: (e) => {
+            if (e.target.checked) selectedScenarios.add(sc.id);
+            else selectedScenarios.delete(sc.id);
+            draw();
+          },
+        }),
+        h(
+          'label',
+          { for: cbId },
+          h('strong', { textContent: sc.title || sc.id }),
+          h(
+            'div',
+            { className: 'muted' },
+            `${sc.category || 'task'} · ${sc.difficulty || 'medium'}${sc.render ? ` · visual (${sc.render})` : ''}`
+          )
+        )
+      );
+    });
+
+    const form = h(
+      'form',
+      {
+        onSubmit: async (e) => {
+          e.preventDefault();
+          if (submitting) return;
+          if (!selectedAgents.size) {
+            submitError = 'Select at least one agent.';
+            draw();
+            return;
+          }
+          if (!selectedScenarios.size) {
+            submitError = 'Select at least one task.';
+            draw();
+            return;
+          }
+          const repNum = Number(repeat);
+          if (!Number.isInteger(repNum) || repNum < 1 || repNum > 20) {
+            submitError = 'Repeats must be a whole number from 1 to 20.';
+            draw();
+            return;
+          }
+
+          const payload = {
+            agents: [...selectedAgents],
+            scenarios: [...selectedScenarios],
+            repeat: repNum,
+            models: {},
+            efforts: {},
+          };
+          for (const id of selectedAgents) {
+            if (models[id] && models[id].trim()) payload.models[id] = models[id].trim();
+            if (efforts[id]) payload.efforts[id] = efforts[id];
+          }
+          if (timeoutSec !== '' && Number(timeoutSec) > 0) {
+            payload.timeoutSec = Number(timeoutSec);
+          }
+
+          submitting = true;
+          submitError = null;
+          draw();
+          try {
+            const res = await apiPost('/api/runs', payload);
+            window.location.hash = `#/runs/${encodeURIComponent(res.id)}`;
+          } catch (err) {
+            submitting = false;
+            submitError = err.message;
+            draw();
+          }
+        },
+      },
+      h(
+        'div',
+        { className: 'page-head' },
+        h('h1', { textContent: 'New Benchmark Run' }),
+        h('a', { href: '#/runs', className: 'btn btn-sm' }, 'Back to Runs')
+      ),
+      h(
+        'div',
+        { className: 'form-grid' },
+        h(
+          'section',
+          { className: 'panel' },
+          h('h2', { textContent: '1. Agents' }),
+          agents.length
+            ? agentRows
+            : h('p', { className: 'muted', textContent: 'No agents detected on PATH.' })
+        ),
+        h(
+          'section',
+          { className: 'panel' },
+          h('h2', { textContent: '2. Tasks' }),
+          h('div', { className: 'suite-tabs' }, ...suiteBtns),
+          scenarioRows.length
+            ? scenarioRows
+            : h('p', { className: 'muted', textContent: 'No scenarios in this suite.' })
+        )
+      ),
+      h(
+        'section',
+        { className: 'panel' },
+        h('h2', { textContent: '3. Schedule & Launch' }),
+        h(
+          'div',
+          { className: 'toolbar-row' },
+          h(
+            'label',
+            { className: 'field-inline' },
+            'Repeats (1–20):',
+            h('input', {
+              id: 'new-repeat',
+              type: 'number',
+              min: 1,
+              max: 20,
+              className: 'num-input',
+              value: repeat,
+              onInput: (e) => {
+                repeat = e.target.value;
+                const el = document.getElementById('new-total-attempts');
+                if (el) {
+                  const n = selectedAgents.size * selectedScenarios.size * (Number(repeat) || 1);
+                  el.textContent = `${selectedAgents.size} agents × ${selectedScenarios.size} tasks × ${Number(repeat) || 1} repeats = ${n} total attempts`;
+                }
+              },
+            })
+          ),
+          h(
+            'label',
+            { className: 'field-inline' },
+            'Timeout (sec, optional):',
+            h('input', {
+              id: 'new-timeout',
+              type: 'number',
+              min: 10,
+              max: 7200,
+              className: 'num-input',
+              placeholder: 'Default…',
+              value: timeoutSec,
+              onInput: (e) => {
+                timeoutSec = e.target.value;
+              },
+            })
+          ),
+          h(
+            'span',
+            { id: 'new-total-attempts', className: 'tabular' },
+            `${selectedAgents.size} agents × ${selectedScenarios.size} tasks × ${Number(repeat) || 1} repeats = ${totalAttempts} total attempts`
+          )
+        ),
+        realSelected
+          ? h(
+              'div',
+              { className: 'warning-box', role: 'note' },
+              'Auto-approve warning: Selected coding agents run with auto-approve permissions inside temporary copies of each scenario. They can execute commands on this machine and consume your own AI subscription or API quota.'
+            )
+          : null,
+        submitError
+          ? h(
+              'p',
+              { className: 'error-inline', role: 'alert' },
+              submitError,
+              submitError.toLowerCase().includes('active')
+                ? h('span', {}, ' ', h('a', { href: '#/runs' }, 'View active runs'))
+                : null
+            )
+          : null,
+        h(
+          'div',
+          { className: 'toolbar-row' },
+          h(
+            'button',
+            { type: 'submit', className: 'btn btn-primary', disabled: submitting || totalAttempts === 0 },
+            submitting ? 'Starting…' : 'Start Benchmark'
+          )
+        )
+      )
+    );
+
+    mainEl.replaceChildren(form);
+  };
+
+  draw();
+}
+
+// ---------- Attempt Inspector <dialog> ----------
+
+function renderDialogBody(ctx) {
+  const { runId, runModel, cell, repIndex, activeTab } = ctx;
+  const attempt = cell.attempts[repIndex];
+  const sc = ctx.scenario;
+
+  cellDialogTitle.textContent = `${sc.title || sc.id} · ${cell.agentName}`;
+  cellDialogSub.textContent = `${cell.model || 'not reported'}${cell.effort ? ` · ${cell.effort}` : ''} · Repeat ${attempt ? attempt.rep : 1}`;
+  repLabel.textContent = `${repIndex + 1} / ${Math.max(1, cell.attempts.length)}`;
+  repPrevBtn.disabled = repIndex <= 0;
+  repNextBtn.disabled = repIndex >= cell.attempts.length - 1;
+
+  const tabs = ['tests', 'diff', 'log', 'picture', 'details'];
+  const tabLabels = { tests: 'Tests', diff: 'Diff', log: 'Log', picture: 'Picture', details: 'Details' };
+  cellDialogTabs.replaceChildren(
+    ...tabs.map((t) =>
+      h(
+        'button',
+        {
+          type: 'button',
+          role: 'tab',
+          className: 'tab-btn',
+          'aria-selected': activeTab === t ? 'true' : 'false',
+          onClick: () => {
+            ctx.activeTab = t;
+            renderDialogBody(ctx);
+          },
+        },
+        tabLabels[t]
+      )
+    )
+  );
+
+  // Sync note form
+  const currentNote = attempt
+    ? (runModel.notes || []).find(
+        (n) => n.agent === attempt.agent && n.scenario === attempt.scenario && n.rep === attempt.rep
+      ) || null
+    : null;
+  ctx.draftRating = currentNote ? currentNote.rating || null : null;
+  noteUpBtn.setAttribute('aria-pressed', ctx.draftRating === 'up' ? 'true' : 'false');
+  noteDownBtn.setAttribute('aria-pressed', ctx.draftRating === 'down' ? 'true' : 'false');
+  noteCommentInput.value = currentNote ? currentNote.comment || '' : '';
+  noteStatus.textContent = '';
+
+  if (!attempt) {
+    cellDialogBody.replaceChildren(h('p', { className: 'muted', textContent: 'No attempt data available.' }));
+    return;
+  }
+
+  if (activeTab === 'tests') {
+    if (attempt.state !== 'done') {
+      cellDialogBody.replaceChildren(
+        h('p', { className: 'muted', textContent: attempt.state === 'running' ? 'Attempt is currently running…' : 'Waiting in queue…' })
+      );
+      return;
+    }
+    const failures = attempt.tests?.failures || [];
+    cellDialogBody.replaceChildren(
+      h(
+        'div',
+        { className: 'toolbar-row' },
+        statusPill(attempt.passed ? 'passed' : 'failed'),
+        h('span', { className: 'tabular' }, `${attempt.tests?.passed ?? 0} / ${attempt.tests?.total ?? 0} hidden tests passed`),
+        h('span', { className: 'muted' }, CATEGORY_LABELS[attempt.category] || attempt.category || '')
+      ),
+      attempt.reason ? h('p', { className: 'muted', textContent: attempt.reason }) : null,
+      failures.length
+        ? h('ul', {}, ...failures.map((f) => h('li', { className: 'mono', textContent: f })))
+        : h('p', { className: 'muted', textContent: attempt.passed ? 'All hidden tests passed.' : 'No individual failure lines recorded.' })
+    );
+    return;
+  }
+
+  if (activeTab === 'diff') {
+    if (!attempt.files?.diff) {
+      cellDialogBody.replaceChildren(h('p', { className: 'muted', textContent: 'No diff recorded for this attempt.' }));
+      return;
+    }
+    cellDialogBody.replaceChildren(h('p', { className: 'muted', textContent: 'Loading diff…' }));
+    apiText(runFileUrl(runId, attempt.files.diff))
+      .then((txt) => {
+        if (!cellDialog.open || ctx.activeTab !== 'diff') return;
+        const lines = parseDiffLines(txt);
+        if (!lines.length) {
+          cellDialogBody.replaceChildren(h('p', { className: 'muted', textContent: 'No code changes.' }));
+          return;
+        }
+        cellDialogBody.replaceChildren(
+          h(
+            'div',
+            { className: 'diff-box' },
+            ...lines.map((l) => h('div', { className: `diff-line ${l.kind}`, textContent: l.text }))
+          )
+        );
+      })
+      .catch((err) => {
+        if (cellDialog.open && ctx.activeTab === 'diff') {
+          cellDialogBody.replaceChildren(h('p', { className: 'error-inline', textContent: err.message }));
+        }
+      });
+    return;
+  }
+
+  if (activeTab === 'log') {
+    const k = attemptKey(attempt.agent, attempt.scenario, attempt.rep);
+    const liveLines = runModel.logs instanceof Map ? runModel.logs.get(k) : null;
+    if (liveLines && liveLines.length && (attempt.state !== 'done' || !attempt.files?.log)) {
+      cellDialogBody.replaceChildren(h('pre', { id: 'dialog-live-log', className: 'log-pre', textContent: liveLines.join('\n') }));
+      return;
+    }
+    if (!attempt.files?.log) {
+      cellDialogBody.replaceChildren(
+        h('pre', { id: 'dialog-live-log', className: 'log-pre', textContent: attempt.state === 'running' ? 'Waiting for output…' : 'No log captured.' })
+      );
+      return;
+    }
+    cellDialogBody.replaceChildren(h('p', { className: 'muted', textContent: 'Loading log…' }));
+    apiText(runFileUrl(runId, attempt.files.log))
+      .then((txt) => {
+        if (!cellDialog.open || ctx.activeTab !== 'log') return;
+        cellDialogBody.replaceChildren(h('pre', { className: 'log-pre', textContent: txt || 'Empty log.' }));
+      })
+      .catch((err) => {
+        if (cellDialog.open && ctx.activeTab === 'log') {
+          cellDialogBody.replaceChildren(h('p', { className: 'error-inline', textContent: err.message }));
+        }
+      });
+    return;
+  }
+
+  if (activeTab === 'picture') {
+    const refPath = (runModel.references || {})[sc.id] || null;
+    const renderPath = attempt.files?.render || null;
+    const refCard = h(
+      'figure',
+      { className: 'pic-frame' },
+      h('figcaption', { textContent: 'Reference (expected)' }),
+      refPath
+        ? h('img', {
+            src: runFileUrl(runId, refPath),
+            alt: `Reference render for ${sc.title || sc.id}`,
+            width: 400,
+            height: 300,
+          })
+        : h('p', { className: 'muted', textContent: 'No reference picture for this task.' })
+    );
+    const agentCard = h(
+      'figure',
+      { className: 'pic-frame' },
+      h('figcaption', { textContent: `${cell.agentName} (repeat ${attempt.rep})` }),
+      renderPath
+        ? h('img', {
+            src: runFileUrl(runId, renderPath),
+            alt: `${cell.agentName} render for ${sc.title || sc.id}`,
+            width: 400,
+            height: 300,
+          })
+        : h('p', { className: 'muted', textContent: attempt.renderError || 'No picture produced.' })
+    );
+    cellDialogBody.replaceChildren(h('div', { className: 'pic-compare' }, refCard, agentCard));
+    return;
+  }
+
+  // Details tab
+  const changes = attempt.changes || {};
+  const detailsList = h(
+    'dl',
+    { className: 'kv-grid' },
+    h('dt', { textContent: 'Status' }),
+    h('dd', {}, statusPill(attempt.state === 'done' ? (attempt.passed ? 'passed' : 'failed') : attempt.state)),
+    h('dt', { textContent: 'Category' }),
+    h('dd', { textContent: CATEGORY_LABELS[attempt.category] || attempt.category || '—' }),
+    h('dt', { textContent: 'Model' }),
+    h('dd', { className: 'mono', textContent: attempt.model || cell.model || 'not reported' }),
+    h('dt', { textContent: 'Effort' }),
+    h('dd', { textContent: attempt.effort || cell.effort || '—' }),
+    h('dt', { textContent: 'Duration' }),
+    h('dd', { className: 'tabular', textContent: fmtDuration(attempt.durationMs) }),
+    h('dt', { textContent: 'Exit code' }),
+    h('dd', { className: 'tabular', textContent: attempt.exitCode != null ? String(attempt.exitCode) : '—' }),
+    h('dt', { textContent: 'Tokens' }),
+    h(
+      'dd',
+      { className: 'tabular' },
+      attempt.inputTokens != null || attempt.outputTokens != null
+        ? `${fmtTokens(attempt.inputTokens)} in / ${fmtTokens(attempt.outputTokens)} out`
+        : 'not reported'
+    ),
+    h('dt', { textContent: 'Cost' }),
+    h('dd', { className: 'tabular', textContent: fmtCost(attempt.costUsd) }),
+    h('dt', { textContent: 'Changed files' }),
+    h(
+      'dd',
+      { className: 'mono' },
+      Array.isArray(changes.files) && changes.files.length
+        ? `${changes.files.join(', ')} (+${changes.insertions || 0} / -${changes.deletions || 0})`
+        : 'none'
+    )
+  );
+  const warnings = [];
+  if (attempt.touchedTests && attempt.touchedTests.length) {
+    warnings.push(
+      h('p', { className: 'warning-box' }, `Edited repository test files (${attempt.touchedTests.join(', ')}). Hidden tests are graded separately.`)
+    );
+  }
+  if (attempt.webLookup && attempt.webLookup.detected) {
+    warnings.push(
+      h('p', { className: 'warning-box' }, `Web lookup detected: ${(attempt.webLookup.evidence || []).join(', ')}`)
+    );
+  }
+  cellDialogBody.replaceChildren(detailsList, ...warnings);
+}
+
+function openCellDialog(ctx) {
+  dialogContext = ctx;
+  renderDialogBody(ctx);
+  if (!cellDialog.open) cellDialog.showModal();
+}
+
+cellDialogClose.addEventListener('click', () => cellDialog.close());
+cellDialog.addEventListener('close', () => {
+  dialogContext = null;
+});
+
+repPrevBtn.addEventListener('click', () => {
+  if (!dialogContext || dialogContext.repIndex <= 0) return;
+  dialogContext.repIndex--;
+  renderDialogBody(dialogContext);
+});
+repNextBtn.addEventListener('click', () => {
+  if (!dialogContext || dialogContext.repIndex >= dialogContext.cell.attempts.length - 1) return;
+  dialogContext.repIndex++;
+  renderDialogBody(dialogContext);
+});
+
+window.addEventListener('keydown', (e) => {
+  if (!cellDialog.open || !dialogContext) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (e.key === 'ArrowLeft' && dialogContext.repIndex > 0) {
+    e.preventDefault();
+    dialogContext.repIndex--;
+    renderDialogBody(dialogContext);
+  } else if (e.key === 'ArrowRight' && dialogContext.repIndex < dialogContext.cell.attempts.length - 1) {
+    e.preventDefault();
+    dialogContext.repIndex++;
+    renderDialogBody(dialogContext);
+  }
+});
+
+noteUpBtn.addEventListener('click', () => {
+  if (!dialogContext) return;
+  dialogContext.draftRating = dialogContext.draftRating === 'up' ? null : 'up';
+  noteUpBtn.setAttribute('aria-pressed', dialogContext.draftRating === 'up' ? 'true' : 'false');
+  noteDownBtn.setAttribute('aria-pressed', dialogContext.draftRating === 'down' ? 'true' : 'false');
+});
+noteDownBtn.addEventListener('click', () => {
+  if (!dialogContext) return;
+  dialogContext.draftRating = dialogContext.draftRating === 'down' ? null : 'down';
+  noteUpBtn.setAttribute('aria-pressed', dialogContext.draftRating === 'up' ? 'true' : 'false');
+  noteDownBtn.setAttribute('aria-pressed', dialogContext.draftRating === 'down' ? 'true' : 'false');
+});
+
+noteForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!dialogContext) return;
+  const { runId, runModel, cell, repIndex, onNoteSaved } = dialogContext;
+  const attempt = cell.attempts[repIndex];
+  if (!attempt) return;
+  const payload = {
+    agent: attempt.agent,
+    scenario: attempt.scenario,
+    rep: attempt.rep,
+    rating: dialogContext.draftRating ?? null,
+    comment: noteCommentInput.value.slice(0, 2000),
+  };
+  noteSaveBtn.disabled = true;
+  noteStatus.textContent = 'Saving…';
+  try {
+    await apiPost(`/api/runs/${encodeURIComponent(runId)}/notes`, payload);
+    const notes = runModel.notes || [];
+    const idx = notes.findIndex(
+      (n) => n.agent === payload.agent && n.scenario === payload.scenario && n.rep === payload.rep
+    );
+    if (idx >= 0) notes[idx] = payload;
+    else notes.push(payload);
+    runModel.notes = notes;
+    noteStatus.textContent = 'Saved';
+    if (onNoteSaved) onNoteSaved();
+  } catch (err) {
+    noteStatus.textContent = err.message;
+  } finally {
+    noteSaveBtn.disabled = false;
+  }
+});
+
+// ---------- Route 3: #/runs/:id (Promptfoo-style Live + Finished Matrix) ----------
+
+async function renderRunDetail(runId, params) {
+  showStateBox('Loading run…', `Fetching data for ${runId}.`);
+
+  let apiRun, allRuns;
+  try {
+    [apiRun, allRuns] = await Promise.all([
+      apiGet(`/api/runs/${encodeURIComponent(runId)}`),
+      apiGet('/api/runs').catch(() => []),
+    ]);
+  } catch (err) {
+    showStateBox(
+      err.status === 404 ? 'Run not found' : 'Unable to load run',
+      err.message,
+      h('a', { href: '#/runs', className: 'btn btn-primary' }, 'Back to Runs')
+    );
+    return;
+  }
+
+  let runModel = hydrateRun(runId, apiRun);
+  let state = parseRunParams(params);
+  let cmpRunModel = null;
+  let renaming = false;
+  let es = null;
+  let liveTimer = null;
+  let sseDisconnected = false;
+
+  const syncHash = () => {
+    const nextHash = buildRunHash(runId, state);
+    if (window.location.hash !== nextHash) {
+      history.replaceState(null, '', nextHash);
+    }
+  };
+
+  const loadComparisonRun = async (cmpId) => {
+    if (!cmpId) {
+      cmpRunModel = null;
+      return;
+    }
+    try {
+      const cmpApi = await apiGet(`/api/runs/${encodeURIComponent(cmpId)}`);
+      cmpRunModel = hydrateRun(cmpId, cmpApi);
+    } catch {
+      cmpRunModel = null;
+    }
+  };
+
+  if (state.cmp) await loadComparisonRun(state.cmp);
+
+  const draw = () => {
+    const matrix = buildMatrix(runModel, runModel.notes);
+    const filtered = filterMatrix(matrix, state);
+    const sortedRows = sortMatrixRows(filtered.rows, state.sort, state.dir);
+    const visibleCols = filtered.visibleColumns;
+
+    const cmpMatrix = cmpRunModel ? buildMatrix(cmpRunModel, cmpRunModel.notes) : null;
+    const cmpBadges = cmpMatrix ? compareColumns(matrix, cmpMatrix) : null;
+
+    // Header + inline rename + actions
+    const titleNode = renaming
+      ? h(
+          'form',
+          {
+            className: 'rename-form',
+            onSubmit: async (e) => {
+              e.preventDefault();
+              const input = document.getElementById('rename-run-input');
+              const nextName = (input ? input.value : '').trim().slice(0, 120);
+              try {
+                await apiPost(`/api/runs/${encodeURIComponent(runId)}/name`, { name: nextName });
+                runModel.name = nextName;
+                renaming = false;
+                announce('Run renamed');
+                draw();
+              } catch (err) {
+                announce(err.message);
+              }
+            },
+          },
+          h('label', { className: 'sr-only', for: 'rename-run-input' }, 'Run name'),
+          h('input', {
+            id: 'rename-run-input',
+            type: 'text',
+            maxlength: 120,
+            autocomplete: 'off',
+            value: runModel.name || '',
+            placeholder: 'Run name…',
+          }),
+          h('button', { type: 'submit', className: 'btn btn-primary btn-sm' }, 'Save'),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-sm',
+              onClick: () => {
+                renaming = false;
+                draw();
+              },
+            },
+            'Cancel'
+          )
+        )
+      : h(
+          'div',
+          { className: 'run-title-group' },
+          h('h1', { textContent: runModel.name || runModel.id }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-ghost btn-sm',
+              onClick: () => {
+                renaming = true;
+                draw();
+                document.getElementById('rename-run-input')?.focus();
+              },
+            },
+            'Rename'
+          ),
+          statusPill(runModel.status),
+          runModel.name ? h('span', { className: 'muted mono', textContent: runModel.id }) : null,
+          runModel.startedAt ? h('span', { className: 'muted', textContent: fmtDate(runModel.startedAt) }) : null
+        );
+
+    const actions = h(
+      'div',
+      { className: 'page-actions' },
+      runModel.status === 'running'
+        ? h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-danger btn-sm',
+              onClick: () => {
+                openConfirm(
+                  'Stop Benchmark Run',
+                  'Stop this benchmark run? Active agent processes will be terminated immediately.',
+                  'Stop Run',
+                  async () => {
+                    await apiPost(`/api/runs/${encodeURIComponent(runId)}/stop`, {});
+                    runModel.status = 'stopped';
+                    if (es) es.close();
+                    draw();
+                  }
+                );
+              },
+            },
+            'Stop Run'
+          )
+        : null,
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-sm',
+          onClick: () => {
+            const csv = exportMatrixCsv(
+              { columns: matrix.columns, rows: sortedRows },
+              visibleCols,
+              runModel.name || runModel.id
+            );
+            downloadText(`${runModel.id}.csv`, csv, 'text/csv;charset=utf-8');
+          },
+        },
+        'Export CSV'
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-sm',
+          onClick: () => {
+            const json = exportMatrixJson(runModel, { columns: visibleCols, rows: sortedRows });
+            downloadText(`${runModel.id}.json`, json, 'application/json;charset=utf-8');
+          },
+        },
+        'Export JSON'
+      )
+    );
+
+    const runHead = h('div', { className: 'run-header' }, titleNode, actions);
+
+    // Live progress strip
+    const progressStrip =
+      runModel.status === 'running' || sseDisconnected || runModel.error
+        ? h(
+            'div',
+            { className: 'progress-strip' },
+            runModel.status === 'running'
+              ? h('progress', { max: Math.max(1, runModel.total || 1), value: runModel.finished || 0 })
+              : null,
+            h(
+              'span',
+              { className: 'tabular' },
+              `${runModel.finished || 0} / ${runModel.total || 0} attempts completed`
+            ),
+            sseDisconnected
+              ? h('span', { className: 'error-inline' }, 'Live stream disconnected — reconnecting…')
+              : null,
+            runModel.error ? h('span', { className: 'error-inline' }, runModel.error) : null
+          )
+        : null;
+
+    // Toolbar
+    const modes = [
+      ['all', 'All'],
+      ['failures', 'Failures'],
+      ['passes', 'Passes'],
+      ['errors', 'Errors'],
+      ['different', 'Different'],
+      ['rated', 'Rated'],
+    ];
+
+    const colMenu = h(
+      'details',
+      { className: 'col-menu' },
+      h('summary', { className: 'btn btn-sm' }, `Columns (${visibleCols.length}/${matrix.columns.length})`),
+      h(
+        'div',
+        { className: 'col-menu-panel' },
+        ...matrix.columns.map((c) => {
+          const isShown = !state.hide.includes(c.key);
+          return h(
+            'label',
+            { className: 'col-check' },
+            h('input', {
+              type: 'checkbox',
+              checked: isShown,
+              onChange: (e) => {
+                const nextHide = new Set(state.hide);
+                if (e.target.checked) nextHide.delete(c.key);
+                else nextHide.add(c.key);
+                state.hide = [...nextHide];
+                syncHash();
+                draw();
+              },
+            }),
+            `${c.agentName} (${c.modelLabel})`
+          );
+        })
+      )
+    );
+
+    const cmpSelect = h(
+      'select',
+      {
+        id: 'cmp-run-select',
+        className: 'compact-select',
+        'aria-label': 'Compare against another run',
+        onChange: async (e) => {
+          state.cmp = e.target.value;
+          syncHash();
+          await loadComparisonRun(state.cmp);
+          draw();
+        },
+      },
+      h('option', { value: '', selected: !state.cmp }, 'Compare: none'),
+      ...(allRuns || [])
+        .filter((r) => r.id !== runId)
+        .map((r) =>
+          h('option', { value: r.id, selected: state.cmp === r.id }, `vs ${r.name || r.id}`)
+        )
+    );
+
+    // Filter chips
+    const chips = [];
+    if (state.mode !== 'all') {
+      chips.push(
+        h(
+          'span',
+          { className: 'chip' },
+          `Mode: ${state.mode}`,
+          h(
+            'button',
+            {
+              type: 'button',
+              'aria-label': 'Clear mode filter',
+              onClick: () => {
+                state.mode = 'all';
+                syncHash();
+                draw();
+              },
+            },
+            '×'
+          )
+        )
+      );
+    }
+    if (state.q) {
+      chips.push(
+        h(
+          'span',
+          { className: 'chip' },
+          `${state.regex ? 'Regex' : 'Search'}: ${state.q}`,
+          h(
+            'button',
+            {
+              type: 'button',
+              'aria-label': 'Clear search filter',
+              onClick: () => {
+                state.q = '';
+                syncHash();
+                draw();
+              },
+            },
+            '×'
+          )
+        )
+      );
+    }
+    if (state.maxCost != null) {
+      chips.push(
+        h(
+          'span',
+          { className: 'chip' },
+          `Max cost ≤ $${state.maxCost}`,
+          h(
+            'button',
+            {
+              type: 'button',
+              'aria-label': 'Clear max cost filter',
+              onClick: () => {
+                state.maxCost = null;
+                syncHash();
+                draw();
+              },
+            },
+            '×'
+          )
+        )
+      );
+    }
+    if (state.maxTime != null) {
+      chips.push(
+        h(
+          'span',
+          { className: 'chip' },
+          `Max time ≤ ${state.maxTime}s`,
+          h(
+            'button',
+            {
+              type: 'button',
+              'aria-label': 'Clear max time filter',
+              onClick: () => {
+                state.maxTime = null;
+                syncHash();
+                draw();
+              },
+            },
+            '×'
+          )
+        )
+      );
+    }
+
+    const toolbar = h(
+      'section',
+      { className: 'toolbar', 'aria-label': 'Matrix controls' },
+      h(
+        'div',
+        { className: 'toolbar-row' },
+        h(
+          'div',
+          { className: 'mode-group', role: 'group', 'aria-label': 'Filter mode' },
+          ...modes.map(([val, label]) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'btn mode-btn',
+                'aria-pressed': state.mode === val ? 'true' : 'false',
+                onClick: () => {
+                  state.mode = val;
+                  syncHash();
+                  draw();
+                },
+              },
+              label
+            )
+          )
+        ),
+        h(
+          'div',
+          { className: 'search-box' },
+          h('label', { className: 'sr-only', for: 'matrix-search' }, 'Search tasks, agents, tests, or failures'),
+          h('input', {
+            id: 'matrix-search',
+            type: 'search',
+            autocomplete: 'off',
+            spellcheck: 'false',
+            placeholder: 'Search tasks, agents, test names, failures…',
+            value: state.q,
+            onInput: (e) => {
+              state.q = e.target.value;
+              syncHash();
+              draw();
+              const inp = document.getElementById('matrix-search');
+              if (inp) {
+                inp.focus();
+                inp.setSelectionRange(inp.value.length, inp.value.length);
+              }
+            },
+          }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-sm',
+              'aria-pressed': state.regex ? 'true' : 'false',
+              title: 'Toggle regular expression search',
+              onClick: () => {
+                state.regex = !state.regex;
+                syncHash();
+                draw();
+              },
+            },
+            '.*'
+          )
+        ),
+        h(
+          'label',
+          { className: 'field-inline' },
+          'Max $',
+          h('input', {
+            id: 'max-cost-input',
+            type: 'number',
+            step: '0.01',
+            min: '0',
+            className: 'num-input',
+            placeholder: 'Any…',
+            value: state.maxCost != null ? String(state.maxCost) : '',
+            onChange: (e) => {
+              const v = e.target.value.trim();
+              state.maxCost = v === '' ? null : Number(v);
+              syncHash();
+              draw();
+            },
+          })
+        ),
+        h(
+          'label',
+          { className: 'field-inline' },
+          'Max s',
+          h('input', {
+            id: 'max-time-input',
+            type: 'number',
+            step: '1',
+            min: '0',
+            className: 'num-input',
+            placeholder: 'Any…',
+            value: state.maxTime != null ? String(state.maxTime) : '',
+            onChange: (e) => {
+              const v = e.target.value.trim();
+              state.maxTime = v === '' ? null : Number(v);
+              syncHash();
+              draw();
+            },
+          })
+        )
+      ),
+      h(
+        'div',
+        { className: 'toolbar-row' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-sm',
+            'aria-pressed': state.charts ? 'true' : 'false',
+            onClick: () => {
+              state.charts = !state.charts;
+              syncHash();
+              draw();
+            },
+          },
+          'Charts'
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-sm',
+            'aria-pressed': state.density === 'compact' ? 'true' : 'false',
+            onClick: () => {
+              state.density = state.density === 'compact' ? 'comfortable' : 'compact';
+              syncHash();
+              draw();
+            },
+          },
+          state.density === 'compact' ? 'Density: Compact' : 'Density: Comfortable'
+        ),
+        colMenu,
+        cmpSelect,
+        h(
+          'span',
+          { className: 'muted tabular', 'aria-live': 'polite' },
+          `showing ${filtered.matchedRowCount} of ${filtered.totalRowCount}`
+        ),
+        filtered.isFiltered
+          ? h('span', { className: 'muted' }, '· Header shows full run totals')
+          : null
+      ),
+      filtered.searchError
+        ? h('div', { className: 'error-inline', role: 'alert' }, filtered.searchError)
+        : null,
+      chips.length ? h('div', { className: 'chips-row' }, ...chips) : null
+    );
+
+    // Charts Strip
+    const chartsStrip = state.charts
+      ? h(
+          'div',
+          { className: 'charts-strip' },
+          renderPassRateChart(visibleCols),
+          renderTimeDistChart(visibleCols),
+          renderHeadToHeadChart(
+            { columns: visibleCols, rows: matrix.rows },
+            state.colA,
+            state.colB,
+            (a, b) => {
+              state.colA = a;
+              state.colB = b;
+              syncHash();
+              draw();
+            }
+          )
+        )
+      : null;
+
+    // Matrix Table
+    const renderColHeader = (col, isCmpCol = false, parentRunLabel = '') => {
+      const sortActive = !isCmpCol && state.sort === col.key;
+      const arrow = sortActive ? (state.dir === 'asc' ? ' ▲' : ' ▼') : '';
+      return h(
+        'th',
+        {
+          scope: 'col',
+          'aria-sort': sortActive ? (state.dir === 'asc' ? 'ascending' : 'descending') : 'none',
+        },
+        h(
+          'div',
+          { className: 'col-head-top' },
+          isCmpCol
+            ? h('span', { textContent: `${col.agentName} (${parentRunLabel})` })
+            : h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'sort-btn',
+                  onClick: () => {
+                    if (state.sort === col.key) state.dir = state.dir === 'asc' ? 'desc' : 'asc';
+                    else {
+                      state.sort = col.key;
+                      state.dir = 'desc';
+                    }
+                    syncHash();
+                    draw();
+                  },
+                },
+                `${col.agentName}${arrow}`
+              ),
+          col.builtin ? h('span', { className: 'pill' }, 'built-in') : null
+        ),
+        h(
+          'div',
+          { className: 'col-head-meta' },
+          h('span', { className: 'mono', textContent: col.modelLabel }),
+          col.effortLabel ? h('span', { textContent: `effort: ${col.effortLabel}` }) : null
+        ),
+        h(
+          'div',
+          { className: 'col-head-stats tabular' },
+          h('span', { textContent: `${fmtPct(col.passRate)} (${col.passed}/${col.total})` }),
+          h('span', { textContent: fmtDuration(col.avgDurationMs) }),
+          col.hasTokens ? h('span', { textContent: `${fmtTokens(col.totalTokens)} tok` }) : null,
+          h('span', { textContent: col.hasCost ? fmtCost(col.totalCost) : 'cost: not reported' })
+        )
+      );
+    };
+
+    const cmpColPairs = [];
+    if (cmpMatrix) {
+      for (const col of visibleCols) {
+        const match =
+          cmpMatrix.columns.find((c) => c.key === col.key) ||
+          cmpMatrix.columns.find((c) => c.agentId === col.agentId && c.model === col.model) ||
+          cmpMatrix.columns.find((c) => c.agentId === col.agentId);
+        cmpColPairs.push({ baseCol: col, cmpCol: match || null });
+      }
+      for (const oc of cmpMatrix.columns) {
+        if (!cmpColPairs.some((p) => p.cmpCol && p.cmpCol.key === oc.key)) {
+          cmpColPairs.push({ baseCol: null, cmpCol: oc });
+        }
+      }
+    }
+
+    const headerCells = [
+      h(
+        'th',
+        {
+          scope: 'col',
+          className: 'task-col',
+          'aria-sort': state.sort === 'task' ? (state.dir === 'asc' ? 'ascending' : 'descending') : 'none',
+        },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'sort-btn',
+            onClick: () => {
+              if (state.sort === 'task') state.dir = state.dir === 'asc' ? 'desc' : 'asc';
+              else {
+                state.sort = 'task';
+                state.dir = 'asc';
+              }
+              syncHash();
+              draw();
+            },
+          },
+          `Task${state.sort === 'task' ? (state.dir === 'asc' ? ' ▲' : ' ▼') : ''}`
+        )
+      ),
+    ];
+
+    if (cmpMatrix) {
+      for (const pair of cmpColPairs) {
+        if (pair.baseCol) headerCells.push(renderColHeader(pair.baseCol, false));
+        if (pair.cmpCol) headerCells.push(renderColHeader(pair.cmpCol, true, cmpRunModel.name || cmpRunModel.id));
+      }
+    } else {
+      for (const col of visibleCols) headerCells.push(renderColHeader(col, false));
+    }
+
+    const renderCellContent = (cell, sc, cmpBadge = null) => {
+      if (!cell || !cell.attempts.length) {
+        return h('span', { className: 'muted', textContent: '—' });
+      }
+      const cls = `cell-btn${cell.matched === false ? ' cell-dim' : ''}`;
+      let scoreText = 'waiting';
+      let scoreCls = 'cell-score muted';
+      let timerEl = null;
+
+      if (cell.state === 'running') {
+        scoreText = 'running';
+        scoreCls = 'cell-score accent';
+        const elapsed = cell.startedAtMs ? Date.now() - cell.startedAtMs : 0;
+        timerEl = h('span', {
+          className: 'muted tabular',
+          'data-live-start': cell.startedAtMs ? String(cell.startedAtMs) : '',
+          textContent: fmtDuration(Math.max(0, elapsed)),
+        });
+      } else if (cell.attemptCount > 0) {
+        scoreText = `${cell.passedCount}/${cell.attemptCount}`;
+        scoreCls =
+          cell.passedCount === cell.attemptCount
+            ? 'cell-score ok'
+            : cell.passedCount === 0
+              ? 'cell-score bad'
+              : 'cell-score warn';
+      }
+
+      const cmpPill =
+        cmpBadge && cmpBadge.status === 'gained'
+          ? h('span', { className: 'pill ok' }, 'gained')
+          : cmpBadge && cmpBadge.status === 'lost'
+            ? h('span', { className: 'pill bad' }, 'lost')
+            : null;
+
+      const notePill = cell.rating
+        ? h('span', { className: 'pill' }, cell.rating === 'up' ? '+1' : '-1')
+        : cell.hasNote
+          ? h('span', { className: 'pill' }, 'note')
+          : null;
+
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: cls,
+          onClick: () =>
+            openCellDialog({
+              runId,
+              runModel,
+              scenario: sc,
+              cell,
+              repIndex: 0,
+              activeTab: cell.state === 'running' ? 'log' : 'tests',
+              onNoteSaved: draw,
+            }),
+        },
+        h(
+          'div',
+          { className: 'cell-top' },
+          h('span', { className: scoreCls, textContent: scoreText }),
+          timerEl,
+          cmpPill,
+          notePill
+        ),
+        cell.attemptCount > 0
+          ? h(
+              'div',
+              { className: 'cell-metrics tabular' },
+              h('span', { textContent: `${cell.testsPassed}/${cell.testsTotal} tests` }),
+              h('span', { textContent: fmtDuration(cell.avgDurationMs) }),
+              cell.totalTokens != null ? h('span', { textContent: `${fmtTokens(cell.totalTokens)} tok` }) : null,
+              cell.totalCost != null ? h('span', { textContent: fmtCost(cell.totalCost) }) : null
+            )
+          : null,
+        cell.failedTests.length
+          ? h(
+              'ul',
+              { className: 'fail-list' },
+              ...cell.failedTests.map((f) => h('li', { textContent: f }))
+            )
+          : null,
+        cell.renderPath
+          ? h('img', {
+              className: 'cell-thumb',
+              src: runFileUrl(runId, cell.renderPath),
+              alt: `${cell.agentName} render for ${sc.title || sc.id}`,
+              width: 96,
+              height: 64,
+              loading: 'lazy',
+            })
+          : null
+      );
+    };
+
+    const bodyRows = sortedRows.map((row) => {
+      const sc = row.scenario;
+      const tds = [
+        h(
+          'th',
+          { scope: 'row', className: 'task-col' },
+          h('strong', { textContent: sc.title || sc.id }),
+          h('div', { className: 'muted', textContent: [sc.category, sc.difficulty].filter(Boolean).join(' · ') })
+        ),
+      ];
+
+      if (cmpMatrix) {
+        const cmpRow = cmpMatrix.rows.find((r) => r.scenario.id === sc.id);
+        for (const pair of cmpColPairs) {
+          if (pair.baseCol) {
+            const cell = row.cells[pair.baseCol.key];
+            const badge = cmpBadges ? cmpBadges.get(`${sc.id}::${pair.baseCol.key}`) : null;
+            tds.push(h('td', { className: 'cell-td' }, renderCellContent(cell, sc, badge)));
+          }
+          if (pair.cmpCol) {
+            const oCell = cmpRow ? cmpRow.cells[pair.cmpCol.key] : null;
+            tds.push(h('td', { className: 'cell-td' }, renderCellContent(oCell, sc, null)));
+          }
+        }
+      } else {
+        for (const col of visibleCols) {
+          tds.push(h('td', { className: 'cell-td' }, renderCellContent(row.cells[col.key], sc, null)));
+        }
+      }
+      return h('tr', {}, ...tds);
+    });
+
+    const matrixSection = sortedRows.length
+      ? h(
+          'div',
+          { className: 'matrix-wrap' },
+          h(
+            'table',
+            { className: `matrix-table density-${state.density}` },
+            h('thead', {}, h('tr', {}, ...headerCells)),
+            h('tbody', {}, ...bodyRows)
+          )
+        )
+      : h(
+          'div',
+          { className: 'empty-box' },
+          h('p', { className: 'muted', textContent: matrix.rows.length ? 'No tasks match the active filters.' : 'No tasks in this run.' })
+        );
+
+    mainEl.replaceChildren(runHead, progressStrip, toolbar, chartsStrip, matrixSection);
+  };
+
+  draw();
+
+  // Live SSE & Elapsed timer if running
+  if (runModel.status === 'running') {
+    es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
+    es.onopen = () => {
+      if (sseDisconnected) {
+        sseDisconnected = false;
+        draw();
+      }
+    };
+    es.onmessage = async (msg) => {
+      let ev;
+      try {
+        ev = JSON.parse(msg.data);
+      } catch {
+        return;
+      }
+      const next = reduceRunEvent(runModel, ev, msg.lastEventId);
+      runModel = { ...next, notes: runModel.notes };
+
+      // Update live log in open dialog if viewing this attempt's log
+      if (ev.type === 'output' && cellDialog.open && dialogContext && dialogContext.activeTab === 'log') {
+        const activeAttempt = dialogContext.cell.attempts[dialogContext.repIndex];
+        if (
+          activeAttempt &&
+          activeAttempt.agent === ev.agent &&
+          activeAttempt.scenario === ev.scenario &&
+          activeAttempt.rep === ev.rep
+        ) {
+          const pre = document.getElementById('dialog-live-log');
+          const lines = runModel.logs.get(attemptKey(ev.agent, ev.scenario, ev.rep)) || [];
+          if (pre) {
+            pre.textContent = lines.join('\n');
+            pre.scrollTop = pre.scrollHeight;
+            return;
+          }
+        }
+      }
+
+      if (ev.type === 'run-end' || ev.type === 'run-error') {
+        es.close();
+        try {
+          const finalApi = await apiGet(`/api/runs/${encodeURIComponent(runId)}`);
+          runModel = hydrateRun(runId, finalApi);
+        } catch {
+          /* keep reduced state */
+        }
+      }
+      draw();
+    };
+    es.onerror = () => {
+      if (runModel.status === 'running') {
+        sseDisconnected = true;
+        draw();
+      }
+    };
+
+    liveTimer = setInterval(() => {
+      const nodes = mainEl.querySelectorAll('[data-live-start]');
+      const now = Date.now();
+      for (const node of nodes) {
+        const start = Number(node.getAttribute('data-live-start'));
+        if (start > 0) node.textContent = fmtDuration(Math.max(0, now - start));
+      }
+    }, 1000);
+  }
+
+  return () => {
+    if (es) es.close();
+    if (liveTimer) clearInterval(liveTimer);
+  };
+}
+
+// ---------- Route 4: #/compare?ids=a,b ----------
+
+async function renderComparePage(initialIds) {
+  showStateBox('Loading runs to compare…', '');
+  let allRuns;
+  try {
+    allRuns = await apiGet('/api/runs');
+  } catch (err) {
+    showStateBox('Unable to load runs', err.message);
+    return;
+  }
+
+  let selectedIds = initialIds.filter((id) => allRuns.some((r) => r.id === id));
+  if (!selectedIds.length && allRuns.length >= 2) {
+    selectedIds = [allRuns[0].id, allRuns[1].id];
+  }
+
+  const runCache = new Map();
+
+  const draw = async () => {
+    const details = await Promise.all(
+      selectedIds.map(async (id) => {
+        if (!runCache.has(id)) {
+          const d = await apiGet(`/api/runs/${encodeURIComponent(id)}`).catch(() => null);
+          if (d) runCache.set(id, hydrateRun(id, d));
+        }
+        return runCache.get(id) || null;
+      })
+    );
+    const loaded = details.filter(Boolean);
+
+    const pickerRow = h(
+      'div',
+      { className: 'panel' },
+      h('h2', { textContent: 'Select Runs (first run is baseline)' }),
+      h(
+        'div',
+        { className: 'toolbar-row' },
+        ...(allRuns || []).map((r) =>
+          h(
+            'label',
+            { className: 'col-check' },
+            h('input', {
+              type: 'checkbox',
+              checked: selectedIds.includes(r.id),
+              onChange: (e) => {
+                if (e.target.checked) selectedIds.push(r.id);
+                else selectedIds = selectedIds.filter((x) => x !== r.id);
+                history.replaceState(null, '', `#/compare?ids=${selectedIds.map(encodeURIComponent).join(',')}`);
+                draw();
+              },
+            }),
+            `${r.name || r.id} (${r.status})`
+          )
+        )
+      )
+    );
+
+    const head = h(
+      'div',
+      { className: 'page-head' },
+      h('h1', { textContent: 'Compare Runs' }),
+      h('a', { href: '#/runs', className: 'btn btn-sm' }, 'All Runs')
+    );
+
+    if (loaded.length < 2) {
+      mainEl.replaceChildren(
+        head,
+        pickerRow,
+        h('div', { className: 'empty-box' }, h('p', { className: 'muted', textContent: 'Choose at least 2 runs to compare.' }))
+      );
+      return;
+    }
+
+    const matrices = loaded.map((r) => ({ run: r, matrix: buildMatrix(r, r.notes) }));
+    const base = matrices[0];
+    const scenarioIds = [...new Set(matrices.flatMap((m) => m.matrix.rows.map((r) => r.scenario)))];
+    const uniqueScenarios = [];
+    const seenSc = new Set();
+    for (const sc of scenarioIds) {
+      if (!seenSc.has(sc.id)) {
+        seenSc.add(sc.id);
+        uniqueScenarios.push(sc);
+      }
+    }
+
+    const colHeaders = [h('th', { scope: 'col' }, 'Task')];
+    for (const m of matrices) {
+      for (const col of m.matrix.columns) {
+        colHeaders.push(
+          h(
+            'th',
+            { scope: 'col' },
+            h('div', { textContent: `${col.agentName} · ${m.run.name || m.run.id}` }),
+            h('div', { className: 'muted mono', textContent: `${col.modelLabel} · ${fmtPct(col.passRate)}` })
+          )
+        );
+      }
+    }
+
+    const cmpMaps = matrices.slice(1).map((m) => compareColumns(m.matrix, base.matrix));
+
+    const rows = uniqueScenarios.map((sc) => {
+      const cells = [h('th', { scope: 'row' }, sc.title || sc.id)];
+      matrices.forEach((m, mIdx) => {
+        const row = m.matrix.rows.find((r) => r.scenario.id === sc.id);
+        for (const col of m.matrix.columns) {
+          const cell = row ? row.cells[col.key] : null;
+          if (!cell || !cell.attemptCount) {
+            cells.push(h('td', { className: 'muted', textContent: '—' }));
+            continue;
+          }
+          const badge = mIdx > 0 ? cmpMaps[mIdx - 1].get(`${sc.id}::${col.key}`) : null;
+          cells.push(
+            h(
+              'td',
+              { className: 'tabular' },
+              h('span', { className: cell.passedCount === cell.attemptCount ? 'ok' : cell.passedCount === 0 ? 'bad' : 'warn' }, `${cell.passedCount}/${cell.attemptCount}`),
+              ' ',
+              h('span', { className: 'muted', textContent: fmtDuration(cell.avgDurationMs) }),
+              badge && badge.status === 'gained' ? h('span', { className: 'pill ok' }, ' gained') : null,
+              badge && badge.status === 'lost' ? h('span', { className: 'pill bad' }, ' lost') : null
+            )
+          );
+        }
+      });
+      return h('tr', {}, ...cells);
+    });
+
+    mainEl.replaceChildren(
+      head,
+      pickerRow,
+      h(
+        'div',
+        { className: 'table-scroll' },
+        h('table', { className: 'data-table' }, h('thead', {}, h('tr', {}, ...colHeaders)), h('tbody', {}, ...rows))
+      )
+    );
+  };
+
+  await draw();
+}
+
+// ---------- Route 5: #/leaderboard ----------
+
+async function renderLeaderboard() {
+  showStateBox('Building leaderboard…', 'Aggregating finished runs across agent, model, and effort configurations.');
+  let runs;
+  try {
+    runs = await apiGet('/api/runs');
+  } catch (err) {
+    showStateBox('Unable to load runs', err.message);
+    return;
+  }
+
+  const finished = (runs || []).filter((r) => r.status === 'done');
+  const details = [];
+  const queue = [...finished];
+  const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+    while (queue.length) {
+      const r = queue.shift();
+      try {
+        const d = await apiGet(`/api/runs/${encodeURIComponent(r.id)}`);
+        details.push(hydrateRun(r.id, d));
+      } catch {
+        /* skip unreadable run */
+      }
+    }
+  });
+  await Promise.all(workers);
+
+  const entries = buildLeaderboard(details);
+  let sortKey = 'solveRate';
+  let sortDir = 'desc';
+
+  const draw = () => {
+    const sorted = sortLeaderboard(entries, sortKey, sortDir);
+    const head = h(
+      'div',
+      { className: 'page-head' },
+      h('h1', { textContent: 'Leaderboard' }),
+      h('span', { className: 'muted', textContent: 'Finished runs combined by agent, model, and effort (built-in agents excluded)' })
+    );
+
+    if (!sorted.length) {
+      mainEl.replaceChildren(
+        head,
+        h(
+          'div',
+          { className: 'empty-box' },
+          h('h2', { textContent: 'No finished runs to rank yet' }),
+          h('p', { className: 'muted', textContent: 'Complete at least one benchmark run with non-built-in agents.' }),
+          h('a', { href: '#/new', className: 'btn btn-primary' }, 'Start a Run')
+        )
+      );
+      return;
+    }
+
+    const thSort = (label, key) => {
+      const active = sortKey === key;
+      const arrow = active ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '';
+      return h(
+        'th',
+        { 'aria-sort': active ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'sort-btn',
+            onClick: () => {
+              if (sortKey === key) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+              else {
+                sortKey = key;
+                sortDir = key === 'name' || key === 'medianDurationMs' || key === 'costPerSolve' ? 'asc' : 'desc';
+              }
+              draw();
+            },
+          },
+          `${label}${arrow}`
+        )
+      );
+    };
+
+    const tbody = h(
+      'tbody',
+      {},
+      ...sorted.map((e, idx) =>
+        h(
+          'tr',
+          {},
+          h('td', { className: 'tabular' }, String(idx + 1)),
+          h('td', {}, h('strong', { textContent: e.agentName })),
+          h('td', { className: 'mono' }, e.modelLabel),
+          h('td', {}, e.effort || '—'),
+          h(
+            'td',
+            { className: 'tabular' },
+            h('strong', { textContent: fmtPct(e.solveRate) }),
+            e.ci ? h('span', { className: 'muted', textContent: ` (95% CI ${fmtPct(e.ci[0])}–${fmtPct(e.ci[1])})` }) : null
+          ),
+          h(
+            'td',
+            { className: 'tabular' },
+            `${e.passed}/${e.attempts} (${e.uniqueTasks} tasks)`,
+            e.lowSample ? h('span', { className: 'pill warn' }, ' low sample') : null
+          ),
+          h('td', { className: 'tabular' }, fmtDuration(e.medianDurationMs)),
+          h('td', { className: 'tabular' }, fmtTokens(e.totalTokens)),
+          h('td', { className: 'tabular' }, e.costPerSolve != null ? `${fmtCost(e.costPerSolve)}/solve` : fmtCost(e.totalCost))
+        )
+      )
+    );
+
+    mainEl.replaceChildren(
+      head,
+      h(
+        'div',
+        { className: 'table-scroll' },
+        h(
+          'table',
+          { className: 'data-table' },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              h('th', { scope: 'col' }, '#'),
+              thSort('Agent', 'name'),
+              h('th', { scope: 'col' }, 'Model'),
+              h('th', { scope: 'col' }, 'Effort'),
+              thSort('Solve Rate', 'solveRate'),
+              thSort('Sample Size', 'attempts'),
+              thSort('Median Time', 'medianDurationMs'),
+              h('th', { scope: 'col' }, 'Tokens'),
+              thSort('Cost', 'costPerSolve')
+            )
+          ),
+          tbody
+        )
+      ),
+      h('p', { className: 'muted', textContent: 'Entries under 5 tasks × 3 repeats (15 attempts across 5 tasks) are flagged "low sample".' })
+    );
+  };
+
+  draw();
+}
+
+// ---------- Router ----------
+
+async function route() {
+  if (activeCleanup) {
+    activeCleanup();
+    activeCleanup = null;
+  }
+  const parsed = parseHash(window.location.hash);
+
+  for (const link of document.querySelectorAll('.topnav a[data-nav]')) {
+    const target = link.getAttribute('data-nav');
+    const isCurrent = target === parsed.route || (parsed.route === 'run' && target === 'runs');
+    if (isCurrent) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+
+  if (parsed.route === 'new') {
+    activeCleanup = await renderNewRun();
+  } else if (parsed.route === 'leaderboard') {
+    activeCleanup = await renderLeaderboard();
+  } else if (parsed.route === 'compare') {
+    activeCleanup = await renderComparePage(parsed.ids || []);
+  } else if (parsed.route === 'run' && parsed.runId) {
+    activeCleanup = await renderRunDetail(parsed.runId, parsed.params);
+  } else {
+    activeCleanup = await renderRunsList();
+  }
+}
+
+connRetryBtn.addEventListener('click', route);
+window.addEventListener('hashchange', route);
+initTheme();
+route();
