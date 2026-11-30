@@ -130,7 +130,7 @@ test('(g) agy timeout is plumbed through runAttempt', async () => {
 
 test('(h) nothing reads the dropped hasGit field', () => {
   const src = path.join(__dirname, '..', 'src');
-  for (const f of fs.readdirSync(src)) assert.doesNotMatch(fs.readFileSync(path.join(src, f), 'utf8'), /hasGit/, f);
+  for (const f of fs.readdirSync(src, { recursive: true })) if (f.endsWith('.js')) assert.doesNotMatch(fs.readFileSync(path.join(src, f), 'utf8'), /hasGit/, f);
 });
 
 test('(i) agent-error reason reaches the console and results.json', () => {
