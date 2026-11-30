@@ -30,6 +30,10 @@ function prepareWorkspace(scenario, workspace) {
   fs.mkdirSync(workspace, { recursive: true });
   fs.cpSync(path.join(scenario.dir, 'repo'), workspace, { recursive: true });
   fs.writeFileSync(path.join(workspace, 'TASK.md'), `# Task: ${scenario.title}\n\n${scenario.task.trim()}\n`);
+  // npm strips .gitignore from packages, so installed copies lose the scenario's ignore file and an agent's
+  // node_modules would count as its changes. Write one before the baseline commit.
+  const gitignore = path.join(workspace, '.gitignore');
+  if (!fs.existsSync(gitignore)) fs.writeFileSync(gitignore, 'node_modules/\n');
   git(workspace, ['init', '-q']);
   git(workspace, ['add', '-A']);
   git(workspace, ['commit', '-q', '-m', 'initial commit']);

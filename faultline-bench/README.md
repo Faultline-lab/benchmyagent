@@ -1,8 +1,8 @@
 # Faultline Bench
 
-Find the best AI coding agent for your codebase. Faultline Bench runs agent CLIs such as Claude Code, Codex CLI, Gemini CLI, OpenCode, Antigravity CLI and Cursor Agent on 6 tasks, grades them with hidden tests, and writes a local HTML report.
+Find the best AI coding agent for your codebase. Faultline Bench runs agent CLIs such as Claude Code, Codex CLI, Gemini CLI, OpenCode, Antigravity CLI and Cursor Agent on 9 built-in tasks, grades them with hidden tests, and writes a local HTML report.
 
-**Warning:** Agents run with auto-approve flags enabled inside a throwaway temporary copy of each scenario, and they can still execute commands on your machine. Every run uses your own AI subscriptions or API credits.
+**Warning:** The app and CLI start agent CLIs with auto-approve flags (for example `--dangerously-skip-permissions`) on your machine. Each task runs in a throwaway temporary copy, but the agent can still execute commands and read or write files outside that copy. Every run uses your own AI subscriptions or API credits.
 
 ## Prerequisites
 
@@ -16,19 +16,39 @@ Faultline Bench includes primary adapters for `claude` (Claude Code), `codex` (C
 
 Experimental adapters support `qwen` (Qwen Code), `cursor` (`cursor-agent`), `copilot` (GitHub Copilot CLI), `amp` (Amp), `aider` (Aider), and `goose` (Goose).
 
-## Run your first benchmark
+## Open the local app (recommended)
 
-Start the interactive runner with `npx` to detect installed CLIs, choose agents and a suite, and open the HTML report:
+From the `faultline-bench` directory in a checkout, start the local app:
+
+```bash
+node bin/faultline.js app
+```
+
+The app opens in your browser and is the main way to use Faultline Bench: start a run, watch attempts finish live, compare agents and runs, and save a note on any attempt. It listens on `127.0.0.1` only, with a random per-session token, so it is not reachable from your network.
+
+The app is not in the published npm release yet. Run it from a checkout as shown, or run `npm link` once and then `faultline app`.
+
+| App option | Description |
+| --- | --- |
+| `--port <n>` | Port on `127.0.0.1` (default: a free port) |
+| `--dir <dir>` | Results folder to browse (default `./faultline-results`) |
+| `--no-open` | Do not open the browser |
+
+## Run from the command line
+
+The published npm release has the CLI. Start the interactive runner to detect installed CLIs, choose agents and a suite, and open the HTML report:
 
 ```bash
 npx faultline-bench
 ```
 
-Run a non-interactive comparison across all 6 scenarios with 3 repeats per task to measure reliability:
+Run a non-interactive comparison across the 6 coding scenarios in the `full` suite with 3 repeats per task:
 
 ```bash
 faultline run --agents claude,codex --suite full --repeat 3
 ```
+
+A single run per task is a smoke test, not a measurement. Use at least `--repeat 3` before comparing agents; one run cannot tell skill from luck.
 
 You can also inspect your environment before starting a run:
 
@@ -37,16 +57,17 @@ You can also inspect your environment before starting a run:
 
 ## Command-line options
 
-Faultline Bench accepts options on `faultline` and `faultline run`, and supports `detect`, `list`, and `help` subcommands.
+Faultline Bench accepts these run options on `faultline` and `faultline run`, and supports `detect`, `list`, and `help` subcommands. App options are listed above.
 
 | Option | Description |
 | --- | --- |
 | `--agents <ids>` | Comma list of agent IDs such as `claude,codex`, or `all` for every installed CLI |
 | `--suite <name>` | Built-in suite to run: `quick` (3 tasks, default), `full` (6 tasks) or `visual` (3 simulations you can see) |
 | `--scenarios <ids>` | Comma list of specific scenario IDs to run instead of a suite |
-| `--repeat <n>` | Times to run each scenario to measure consistency (`1` to `20`, default `1`) |
-| `--timeout <sec>` | Per-task timeout in seconds (`10` to `7200`; defaults per scenario to `420s` to `540s`) |
+| `--repeat <n>` | Times to run each scenario (`1` to `20`, default `1`). Use at least `3` before comparing agents; one run is a smoke test |
+| `--timeout <sec>` | Per-task timeout in seconds (`10` to `7200`; defaults per scenario to `420s` to `600s`) |
 | `--model <agent=model>` | Override the model for an agent, such as `--model claude=sonnet` (repeatable) |
+| `--effort <level>` | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`; use `--effort agent=level` to set it per agent (repeatable) |
 | `--agent-cmd <spec>` | Register a custom agent command template as `"name=mycli --yes -p {prompt}"` (repeatable) |
 | `--parallel <n>` | Maximum agents to run concurrently (`1` to `16`, default: all selected agents) |
 | `--out <dir>` | Directory for reports and logs (default `./faultline-results/<run>`) |
@@ -116,12 +137,15 @@ faultline run --agents oracle,noop
 
 Each run writes a self-contained `report.html`, structured `results.json`, and per-attempt `.log`, `.diff`, and `.grade.txt` files under the `--out` directory.
 
-The HTML report includes these views:
+The HTML report has these sections:
 
-- **See the results** (visual scenarios): the reference picture, then every attempt's picture with a PASS or FAIL badge
-- **Leaderboard**: ranks agents by solve rate (with a 95% interval), hidden test pass rate, median duration, reported tokens and cost, web lookups and failure breakdown. With `--repeat` above `1` it adds *Solved every run* (pass^k), *Solved at least once* (pass@k), *Same result every run*, flaky scenarios, and cost and time per solved task
-- **Scenario matrix**: compares per-scenario solve counts and median durations across agents, linking directly to each attempt
-- **Every attempt**: displays failing hidden test names, syntax-highlighted `git` diffs, the tail of agent output logs, exit codes, and a warning if the agent edited visible test files
+- **Overview**: headline pass counts and the run settings
+- **Demos** (visual suite only): the reference picture, then every attempt's picture with a PASS or FAIL badge
+- **Performance**: solve rate with a 95% interval, hidden test pass rate, median duration, web lookups and failure breakdown. With `--repeat` above `1` it adds *Solved every run* (pass^k), *Solved at least once* (pass@k), *Same result every run*, flaky scenarios, and cost and time per solved task
+- **Cost and tokens**: reported spend and token use, when the agent CLI reports them
+- **Time**: duration by agent and task
+- **Results by task**: per-task solve counts and median durations across agents, linking directly to each attempt
+- **Every run**: each attempt's failing hidden test names, syntax-highlighted `git` diff, log tail, exit code, and a warning if the agent edited visible test files
 
 Faultline Bench classifies every attempt into one of 6 outcomes:
 
@@ -136,11 +160,11 @@ Faultline Bench classifies every attempt into one of 6 outcomes:
 
 ## Keeping agents from looking up answers
 
-The prompt does not name Faultline or say it is a test, the workspace folder and its git history use neutral names, and the prompt asks agents not to search the web. Where an agent CLI has a verified switch to turn off its web tools (currently Claude Code), Faultline uses it. Every attempt's output is also scanned for web tool calls and download commands; an attempt that looked something up gets a *looked up the web* badge and counts in the leaderboard's *Web lookups* column.
+The prompt does not name Faultline or say it is a test, the workspace folder and its git history use neutral names, and the prompt asks agents not to search the web. Where an agent CLI has a verified switch to turn off its web tools (currently Claude Code), Faultline uses it. Every attempt's output is also scanned for web tool calls and download commands; an attempt that looked something up gets a *looked up the web* badge and counts in the Performance table's *Web lookups* column.
 
 ## Local execution and privacy
 
-Faultline Bench itself has no accounts and no telemetry, and it uploads nothing. The agent CLIs you select send the scenario code to their own AI providers, as they normally do.
+Faultline Bench itself has no accounts and no telemetry, and it uploads nothing. The local app listens on `127.0.0.1` only and requires a random per-session token. The agent CLIs you select send the scenario code to their own AI providers, as they normally do.
 
 ## License and prior art credits
 

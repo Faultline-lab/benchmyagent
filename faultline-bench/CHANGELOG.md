@@ -13,17 +13,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The report's *See the results* gallery shows the correct reference picture next to every attempt's picture, with PASS or FAIL.
 - Reliability metrics: *Solved every run* (pass^k), *Solved at least once* (pass@k), flaky scenarios, a 95% interval on the solve rate, and cost and time per solved task. They are also in `results.json` under `summary[].metrics`.
 - Web lookup detection: attempts whose output shows web tool calls or download commands get a badge and count in a *Web lookups* column.
+- `faultline app`: a local web app to start runs, watch attempts finish live, compare agents and runs, and save a note on any attempt. It listens on `127.0.0.1` only.
+- A package test that packs the tarball, runs the packed CLI with the built-in oracle agent, and checks that the app files ship.
 
 ### Changed
 
 - The agent prompt no longer names the tool or calls the run an evaluation, and asks agents not to search the web. Claude Code runs with its web tools disabled.
 - Agents no longer see the tool's name or the task id in their folder name or git history.
 - *Consistent* is renamed *Same result every run*.
+- The README presents the local app as the main way to use Faultline Bench, lists 9 tasks and the current report sections, documents `--effort`, and states the auto-approve, repeat and loopback facts.
 
 ### Fixed
 
 - Grading still works when Faultline itself runs under `node --test`.
 - The report never embeds a render file from outside its output folder.
+- Installed copies now write `.gitignore` with `node_modules/` into each workspace when the scenario has none, so dependencies an agent installs no longer count as its changes. npm strips `.gitignore` from packages.
+- `npm test` runs the suite once on Node 18.19, 20, 22 and 24 instead of loading some test files twice on Node 18.
 
 ## [0.2.0] - 2026-11-27
 
