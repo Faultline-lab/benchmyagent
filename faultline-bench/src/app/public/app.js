@@ -68,6 +68,70 @@ const confirmOkBtn = document.getElementById('confirm-ok-btn');
 
 let activeCleanup = null;
 let dialogContext = null;
+let routeToken = 0;
+let confirmCleanup = null;
+
+function isInside(parent, node) {
+  let cur = node;
+  while (cur) {
+    if (cur === parent) return true;
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function findByFocusKey(container, key) {
+  if (!key) return null;
+  for (const el of container.querySelectorAll('[data-focus-key]')) {
+    if (el.getAttribute('data-focus-key') === key) return el;
+  }
+  return null;
+}
+
+function preserveFocus(container, renderFn) {
+  const active = document.activeElement;
+  let focusKey = null;
+  let focusId = null;
+  let selStart = null;
+  let selEnd = null;
+  if (active && isInside(container, active)) {
+    focusKey = active.getAttribute ? active.getAttribute('data-focus-key') : null;
+    focusId = !focusKey && active.id ? active.id : null;
+    if (typeof active.selectionStart === 'number') {
+      selStart = active.selectionStart;
+      selEnd = active.selectionEnd;
+    }
+  }
+  const openDetailsKeys = [];
+  for (const det of container.querySelectorAll('details')) {
+    if (det.open) {
+      const k = det.getAttribute('data-focus-key');
+      if (k) openDetailsKeys.push(k);
+    }
+  }
+
+  renderFn();
+
+  for (const k of openDetailsKeys) {
+    const det = findByFocusKey(container, k);
+    if (det) det.open = true;
+  }
+  const target = focusKey
+    ? findByFocusKey(container, focusKey)
+    : focusId
+      ? document.getElementById(focusId)
+      : null;
+  if (target && typeof target.focus === 'function') {
+    target.focus();
+    if (selStart != null && typeof target.setSelectionRange === 'function') {
+      try {
+        target.setSelectionRange(selStart, selEnd ?? selStart);
+      } catch {
+        /* ignore non-text inputs */
+      }
+    }
+  }
+}
 
 // ---------- DOM & API Helpers ----------
 
@@ -234,10 +298,21 @@ function showStateBox(title, body, actionEl = null) {
   );
 }
 
-function openConfirm(title, message, okLabel, onConfirm) {
+function openConfirm(title, message, okLabel, onConfirm, okClass = 'btn btn-danger') {
+  if (confirmCleanup) {
+    confirmCleanup();
+    confirmCleanup = null;
+  }
   document.getElementById('confirm-dialog-title').textContent = title;
   confirmBody.textContent = message;
   confirmOkBtn.textContent = okLabel;
+  confirmOkBtn.className = okClass;
+  const cleanup = () => {
+    confirmOkBtn.removeEventListener('click', onOk);
+    confirmCancelBtn.removeEventListener('click', onCancel);
+    confirmDialog.removeEventListener('close', onClose);
+    if (confirmCleanup === cleanup) confirmCleanup = null;
+  };
   const onOk = async () => {
     cleanup();
     confirmDialog.close();
@@ -247,12 +322,13 @@ function openConfirm(title, message, okLabel, onConfirm) {
     cleanup();
     confirmDialog.close();
   };
-  const cleanup = () => {
-    confirmOkBtn.removeEventListener('click', onOk);
-    confirmCancelBtn.removeEventListener('click', onCancel);
+  const onClose = () => {
+    cleanup();
   };
+  confirmCleanup = cleanup;
   confirmOkBtn.addEventListener('click', onOk);
   confirmCancelBtn.addEventListener('click', onCancel);
+  confirmDialog.addEventListener('close', onClose);
   confirmDialog.showModal();
 }
 
@@ -304,9 +380,15 @@ function initTheme() {
 
 // ---------- Global Run Switcher (Ctrl/Cmd+K) ----------
 
+let pickerInputHandler = null;
+let pickerKeyHandler = null;
+let pickerListKeyHandler = null;
+
 async function openRunPicker() {
+  if (cellDialog.open || confirmDialog.open) return;
   pickerSearchInput.value = '';
-  setChildren(pickerListEl, h('li', { className: 'muted', textContent: 'Loading runs…' }));
+  pickerSearchInput.removeAttribute('aria-activedescendant');
+  setChildren(pickerListEl, h('li', { role: 'none', className: 'muted', textContent: 'Loading runs…' }));
   pickerDialog.showModal();
   pickerSearchInput.focus();
 
@@ -314,32 +396,55 @@ async function openRunPicker() {
   try {
     runs = await apiGet('/api/runs');
   } catch (err) {
-    setChildren(pickerListEl, h('li', { className: 'error-inline', textContent: err.message }));
+    setChildren(pickerListEl, h('li', { role: 'none', className: 'error-inline', textContent: err.message }));
     return;
   }
 
+  let activeIdx = 0;
+  let currentFiltered = [];
+
+  const updateActiveOption = () => {
+    const btns = pickerListEl.querySelectorAll('.picker-item');
+    btns.forEach((btn, i) => {
+      const selected = i === activeIdx;
+      btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+      btn.className = `picker-item${selected ? ' is-active' : ''}`;
+    });
+    const activeBtn = btns[activeIdx];
+    if (activeBtn && activeBtn.id) {
+      pickerSearchInput.setAttribute('aria-activedescendant', activeBtn.id);
+    } else {
+      pickerSearchInput.removeAttribute('aria-activedescendant');
+    }
+  };
+
   const renderItems = (q) => {
     const needle = String(q || '').trim().toLowerCase();
-    const filtered = (runs || []).filter((r) => {
+    currentFiltered = (runs || []).filter((r) => {
       if (!needle) return true;
       const hay = `${r.id} ${r.name || ''} ${r.status} ${(r.agents || []).map((a) => a.name || a.id).join(' ')}`.toLowerCase();
       return hay.includes(needle);
     });
-    if (!filtered.length) {
-      setChildren(pickerListEl, h('li', { className: 'muted', textContent: 'No matching runs.' }));
+    activeIdx = 0;
+    if (!currentFiltered.length) {
+      pickerSearchInput.removeAttribute('aria-activedescendant');
+      setChildren(pickerListEl, h('li', { role: 'none', className: 'muted', textContent: 'No matching runs.' }));
       return;
     }
     setChildren(
       pickerListEl,
-      ...filtered.map((r) =>
+      ...currentFiltered.map((r, i) =>
         h(
           'li',
-          {},
+          { role: 'none' },
           h(
             'button',
             {
+              id: `picker-opt-${i}`,
               type: 'button',
-              className: 'picker-item',
+              role: 'option',
+              'aria-selected': i === 0 ? 'true' : 'false',
+              className: `picker-item${i === 0 ? ' is-active' : ''}`,
               onClick: () => {
                 pickerDialog.close();
                 window.location.hash = `#/runs/${encodeURIComponent(r.id)}`;
@@ -356,16 +461,51 @@ async function openRunPicker() {
         )
       )
     );
+    updateActiveOption();
   };
 
   renderItems('');
-  pickerSearchInput.oninput = () => renderItems(pickerSearchInput.value);
-  pickerSearchInput.onkeydown = (e) => {
-    if (e.key === 'Enter') {
-      const first = pickerListEl.querySelector('.picker-item');
-      if (first) first.click();
+  if (pickerInputHandler) pickerSearchInput.removeEventListener('input', pickerInputHandler);
+  if (pickerKeyHandler) pickerSearchInput.removeEventListener('keydown', pickerKeyHandler);
+  if (pickerListKeyHandler) pickerListEl.removeEventListener('keydown', pickerListKeyHandler);
+
+  pickerInputHandler = () => renderItems(pickerSearchInput.value);
+  pickerKeyHandler = (e) => {
+    const btns = pickerListEl.querySelectorAll('.picker-item');
+    if (!btns.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      activeIdx = (activeIdx + 1) % btns.length;
+      updateActiveOption();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      activeIdx = (activeIdx - 1 + btns.length) % btns.length;
+      updateActiveOption();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = btns[activeIdx] || btns[0];
+      if (target) target.click();
     }
   };
+  pickerListKeyHandler = (e) => {
+    const btns = pickerListEl.querySelectorAll('.picker-item');
+    if (!btns.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      activeIdx = (activeIdx + 1) % btns.length;
+      updateActiveOption();
+      btns[activeIdx]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      activeIdx = (activeIdx - 1 + btns.length) % btns.length;
+      updateActiveOption();
+      btns[activeIdx]?.focus();
+    }
+  };
+
+  pickerSearchInput.addEventListener('input', pickerInputHandler);
+  pickerSearchInput.addEventListener('keydown', pickerKeyHandler);
+  pickerListEl.addEventListener('keydown', pickerListKeyHandler);
 }
 
 runPickerBtn.addEventListener('click', openRunPicker);
@@ -373,6 +513,7 @@ pickerCloseBtn.addEventListener('click', () => pickerDialog.close());
 
 window.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    if (cellDialog.open || confirmDialog.open) return;
     e.preventDefault();
     if (pickerDialog.open) pickerDialog.close();
     else openRunPicker();

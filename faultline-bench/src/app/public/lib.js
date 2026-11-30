@@ -13,6 +13,12 @@ export const CATEGORY_LABELS = {
 
 const ERROR_CATEGORIES = new Set(['timeout', 'agent_error', 'no_changes', 'broken_code']);
 const ENV_ERROR_CATEGORIES = new Set(['timeout', 'agent_error']);
+const MAX_LOG_LINES = 2500;
+const MAX_SEEN_EVENT_IDS = 5000;
+
+export function isEnvError(attempt) {
+  return !!(attempt && !attempt.passed && (ENV_ERROR_CATEGORIES.has(attempt.category) || attempt.agentReportedError === true));
+}
 
 export function shortcutHint(platform = '', userAgent = '') {
   const s = `${platform || ''} ${userAgent || ''}`;
@@ -72,6 +78,7 @@ export function fmtDate(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
   return new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
@@ -107,7 +114,11 @@ export function parseHash(hash) {
     return { route: 'compare', ids, params };
   }
   if (segs[0] === 'runs' && segs[1]) {
-    return { route: 'run', runId: decodeURIComponent(segs[1]), params };
+    try {
+      return { route: 'run', runId: decodeURIComponent(segs[1]), params };
+    } catch {
+      return { route: 'not-found', params };
+    }
   }
   return { route: 'runs', params };
 }
@@ -180,11 +191,21 @@ export function createLiveRunState(meta = {}) {
     total: meta.total || 0,
     finished: meta.finished || 0,
     references: meta.references || {},
-    error: null,
+    error: meta.error || null,
     attempts: new Map(),
     logs: new Map(),
     seenEventIds: new Set(),
   };
+}
+
+function recordSeenEventId(seen, idStr) {
+  if (!idStr) return;
+  if (seen.has(idStr)) return;
+  if (seen.size >= MAX_SEEN_EVENT_IDS) {
+    const oldest = seen.values().next().value;
+    if (oldest !== undefined) seen.delete(oldest);
+  }
+  seen.add(idStr);
 }
 
 export function reduceRunEvent(state, ev, eventId = null) {
@@ -194,20 +215,56 @@ export function reduceRunEvent(state, ev, eventId = null) {
     return state;
   }
 
+  // Hot path for output events: append in place without cloning attempts or seenEventIds.
+  if (ev.type === 'output') {
+    recordSeenEventId(state.seenEventIds, idStr);
+    const k = attemptKey(ev.agent, ev.scenario, ev.rep);
+    let lines = state.logs.get(k);
+    if (!lines) {
+      lines = [];
+      state.logs.set(k, lines);
+    }
+    if (lines.length >= MAX_LOG_LINES) lines.shift();
+    lines.push(String(ev.line ?? ''));
+    return state;
+  }
+
+  const seenEventIds = new Set(state.seenEventIds);
+  recordSeenEventId(seenEventIds, idStr);
   const next = {
     ...state,
     attempts: new Map(state.attempts),
-    logs: new Map(state.logs),
-    seenEventIds: new Set(state.seenEventIds),
+    logs: state.logs,
+    seenEventIds,
   };
-  if (idStr) next.seenEventIds.add(idStr);
 
   if (ev.type === 'run-start') {
     next.id = ev.runId || next.id;
     next.status = next.status === 'stopped' ? 'stopped' : 'running';
     next.startedAt = next.startedAt || ev.t || null;
-    if (Array.isArray(ev.agents)) next.agents = ev.agents;
-    if (Array.isArray(ev.scenarios)) next.scenarios = ev.scenarios;
+    if (Array.isArray(ev.agents)) {
+      const existingById = new Map((state.agents || []).map((a) => [a.id, a]));
+      next.agents = ev.agents.map((a) => {
+        const prev = existingById.get(a.id) || {};
+        return {
+          ...prev,
+          ...a,
+          model: a.model ?? prev.model ?? null,
+          effort: a.effort ?? prev.effort ?? null,
+          builtin: a.builtin ?? prev.builtin,
+        };
+      });
+    }
+    if (Array.isArray(ev.scenarios)) {
+      const existingSc = new Map(
+        (state.scenarios || []).map((s) => (typeof s === 'string' ? [s, { id: s, title: s }] : [s.id, s]))
+      );
+      next.scenarios = ev.scenarios.map((s) => {
+        const obj = typeof s === 'string' ? { id: s, title: s } : s;
+        const prev = existingSc.get(obj.id) || {};
+        return { ...prev, ...obj };
+      });
+    }
     if (ev.repeat) next.repeat = ev.repeat;
     if (typeof ev.total === 'number') next.total = ev.total;
 
@@ -230,7 +287,7 @@ export function reduceRunEvent(state, ev, eventId = null) {
               durationMs: null,
               tests: null,
               usage: { inputTokens: null, outputTokens: null, costUsd: null },
-              files: {},
+              files: { log: null, diff: null, render: null },
             });
           }
         }
@@ -252,21 +309,17 @@ export function reduceRunEvent(state, ev, eventId = null) {
     return next;
   }
 
-  if (ev.type === 'output') {
-    const k = attemptKey(ev.agent, ev.scenario, ev.rep);
-    const prevLines = next.logs.get(k) || [];
-    const updated = prevLines.length >= 2500 ? [...prevLines.slice(-2499), String(ev.line ?? '')] : [...prevLines, String(ev.line ?? '')];
-    next.logs.set(k, updated);
-    return next;
-  }
-
   if (ev.type === 'attempt-end') {
     const k = attemptKey(ev.agent, ev.scenario, ev.rep);
     const prev = next.attempts.get(k) || { agent: ev.agent, scenario: ev.scenario, rep: ev.rep, files: {} };
     const usage = ev.usage || {};
+    const tokensObj = ev.tokens && typeof ev.tokens === 'object' ? ev.tokens : {};
     const costUsd = ev.costUsd ?? usage.costUsd ?? null;
-    const inputTokens = ev.inputTokens ?? usage.inputTokens ?? null;
-    const outputTokens = ev.outputTokens ?? usage.outputTokens ?? null;
+    const inputTokens = ev.inputTokens ?? tokensObj.input ?? usage.inputTokens ?? null;
+    const outputTokens = ev.outputTokens ?? tokensObj.output ?? usage.outputTokens ?? null;
+    const prevFiles = prev.files || {};
+    const evFiles = ev.files && typeof ev.files === 'object' ? ev.files : {};
+    const evTests = ev.tests || {};
     next.attempts.set(k, {
       ...prev,
       state: 'done',
@@ -274,15 +327,29 @@ export function reduceRunEvent(state, ev, eventId = null) {
       category: ev.category || (ev.passed ? 'passed' : 'tests_failed'),
       reason: ev.reason ?? null,
       durationMs: ev.durationMs ?? null,
-      tests: ev.tests || { passed: 0, total: 0, failures: [] },
+      tests: {
+        passed: evTests.passed ?? 0,
+        total: evTests.total ?? 0,
+        failed: evTests.failed ?? Math.max(0, (evTests.total ?? 0) - (evTests.passed ?? 0)),
+        failures: Array.isArray(evTests.failures) ? evTests.failures : [],
+      },
       costUsd,
       inputTokens,
       outputTokens,
       usage: { inputTokens, outputTokens, costUsd, turns: usage.turns ?? null },
       model: ev.model ?? prev.model ?? null,
       effort: ev.effort ?? prev.effort ?? null,
-      files: ev.files || prev.files || {},
+      files: {
+        log: evFiles.log ?? prevFiles.log ?? null,
+        diff: evFiles.diff ?? prevFiles.diff ?? null,
+        render: evFiles.render ?? prevFiles.render ?? null,
+      },
       renderError: ev.renderError ?? prev.renderError ?? null,
+      agentReportedError: ev.agentReportedError ?? prev.agentReportedError ?? false,
+      exitCode: ev.exitCode ?? prev.exitCode ?? null,
+      changes: ev.changes ?? prev.changes ?? null,
+      touchedTests: ev.touchedTests ?? prev.touchedTests ?? null,
+      webLookup: ev.webLookup ?? prev.webLookup ?? null,
     });
     if (typeof ev.finished === 'number') next.finished = ev.finished;
     else {
@@ -317,8 +384,8 @@ export function hydrateRun(runId, apiData) {
       id: r.runId || runId,
       name: data.name || r.name || '',
       status: data.status || 'done',
-      startedAt: r.startedAt || null,
-      finishedAt: r.finishedAt || null,
+      startedAt: r.startedAt || data.startedAt || null,
+      finishedAt: r.finishedAt || data.finishedAt || null,
       config: r.config || {},
       agents: Array.isArray(r.agents) ? r.agents : [],
       scenarios: Array.isArray(r.scenarios) ? r.scenarios : [],
@@ -328,7 +395,7 @@ export function hydrateRun(runId, apiData) {
       references: r.references || {},
       attempts: (r.attempts || []).map((a) => ({ ...a, state: 'done' })),
       logs: new Map(),
-      error: null,
+      error: data.error || null,
       notes: Array.isArray(data.notes) ? data.notes : [],
     };
   }
@@ -337,6 +404,9 @@ export function hydrateRun(runId, apiData) {
     id: runId,
     name: data.name || '',
     status: data.status || 'running',
+    startedAt: data.startedAt || null,
+    finishedAt: data.finishedAt || null,
+    error: data.error || null,
     agents: Array.isArray(data.agents) ? data.agents : [],
     scenarios: Array.isArray(data.scenarios) ? data.scenarios.map((s) => (typeof s === 'string' ? { id: s, title: s } : s)) : [],
     repeat: data.repeat || 1,
@@ -347,6 +417,9 @@ export function hydrateRun(runId, apiData) {
     live = reduceRunEvent(live, ev);
   }
   if (data.status) live.status = data.status;
+  live.error = data.error || live.error || null;
+  live.finishedAt = data.finishedAt || live.finishedAt || null;
+  live.startedAt = data.startedAt || live.startedAt || null;
   if (typeof data.total === 'number' && data.total > live.total) live.total = data.total;
   if (typeof data.finished === 'number' && data.finished > live.finished) live.finished = data.finished;
   return {
@@ -381,13 +454,16 @@ function mostCommonNonEmpty(values) {
 
 function normalizeAttempt(a) {
   const usage = a.usage || {};
-  const inputTokens = a.inputTokens ?? usage.inputTokens ?? null;
-  const outputTokens = a.outputTokens ?? usage.outputTokens ?? null;
+  const tokObj = a.tokens && typeof a.tokens === 'object' ? a.tokens : null;
+  const inputTokens = a.inputTokens ?? tokObj?.input ?? usage.inputTokens ?? null;
+  const outputTokens = a.outputTokens ?? tokObj?.output ?? usage.outputTokens ?? null;
   const costUsd = a.costUsd ?? usage.costUsd ?? null;
   const tokens =
-    typeof inputTokens === 'number' || typeof outputTokens === 'number'
-      ? (inputTokens || 0) + (outputTokens || 0)
-      : null;
+    typeof a.tokens === 'number' && Number.isFinite(a.tokens)
+      ? a.tokens
+      : typeof inputTokens === 'number' || typeof outputTokens === 'number'
+        ? (inputTokens || 0) + (outputTokens || 0)
+        : null;
   const tests = a.tests || { passed: 0, total: 0, failed: 0, failures: [] };
   return {
     ...a,
@@ -484,14 +560,18 @@ export function buildMatrix(runModel, notesList = []) {
     return (colKeysByAgent.get(a.agent) || [])[0] || k;
   };
 
-  // Compute full unfiltered column totals
+  // Compute full unfiltered column totals (environment errors excluded from solve rate)
   const repeatCount = Number(model.repeat || model.config?.repeat || 1) || 1;
+  const runEnded = Boolean(model.status && model.status !== 'running');
   const columns = [...colMap.values()].map((col) => {
     const allForCol = attempts.filter((a) => getColKeyForAttempt(a) === col.key);
     const mine = allForCol.filter((a) => a.state === 'done');
-    const passed = mine.filter((a) => a.passed).length;
-    const total = mine.length;
-    const planned = Math.max(total, allForCol.length, scenarios.length * repeatCount);
+    const errors = mine.filter(isEnvError).length;
+    const valid = mine.filter((a) => !isEnvError(a));
+    const passed = valid.filter((a) => a.passed).length;
+    const total = valid.length;
+    const completedCount = mine.length;
+    const planned = Math.max(completedCount, allForCol.length, scenarios.length * repeatCount);
     const durations = mine.map((a) => a.durationMs).filter((d) => d != null);
     const costs = mine.map((a) => a.costUsd).filter((c) => c != null);
     const toks = mine.map((a) => a.tokens).filter((t) => t != null);
@@ -500,6 +580,8 @@ export function buildMatrix(runModel, notesList = []) {
       ...col,
       passed,
       total,
+      errors,
+      completedCount,
       planned,
       passRate: total ? passed / total : null,
       ci: total ? wilsonCI(passed, total) : null,
@@ -528,8 +610,10 @@ export function buildMatrix(runModel, notesList = []) {
 
       const done = cellAttempts.filter((a) => a.state === 'done');
       const running = cellAttempts.filter((a) => a.state === 'running');
-      const passedCount = done.filter((a) => a.passed).length;
-      const failedCount = done.filter((a) => !a.passed).length;
+      const envErrorCount = done.filter(isEnvError).length;
+      const validDone = done.filter((a) => !isEnvError(a));
+      const passedCount = validDone.filter((a) => a.passed).length;
+      const failedCount = validDone.filter((a) => !a.passed).length;
       const errorCount = done.filter(
         (a) => !a.passed && (ERROR_CATEGORIES.has(a.category) || a.agentReportedError || a.renderError)
       ).length;
@@ -553,14 +637,14 @@ export function buildMatrix(runModel, notesList = []) {
 
       const renderAttempt = cellAttempts.find((a) => a.files?.render);
       const renderErrorAttempt = cellAttempts.find((a) => a.renderError);
-      const cellState = running.length
+      const cellState = running.length && !runEnded
         ? 'running'
         : done.length && done.length === cellAttempts.length
           ? 'done'
           : done.length > 0
-            ? 'running'
+            ? 'partial'
             : cellAttempts.length
-              ? 'waiting'
+              ? (runEnded ? 'stopped' : 'waiting')
               : 'empty';
 
       cells[col.key] = {
@@ -572,13 +656,15 @@ export function buildMatrix(runModel, notesList = []) {
         effort: mostCommonNonEmpty(cellAttempts.map((a) => a.effort)) || col.effort,
         attempts: cellAttempts,
         state: cellState,
-        startedAtMs: running[0]?.startedAt ? Date.parse(running[0].startedAt) : null,
+        startedAtMs: !runEnded && running[0]?.startedAt ? Date.parse(running[0].startedAt) : null,
         attemptCount: done.length,
+        validCount: validDone.length,
         totalReps: cellAttempts.length,
         passedCount,
         failedCount,
         errorCount,
-        passRate: done.length ? passedCount / done.length : null,
+        envErrorCount,
+        passRate: validDone.length ? passedCount / validDone.length : null,
         testsPassed,
         testsTotal,
         failedTests,
@@ -601,13 +687,77 @@ export function buildMatrix(runModel, notesList = []) {
 
 // ---------- Search, Filtering, & Sorting ----------
 
+function hasNestedQuantifier(pattern) {
+  const stack = [{ hasQuant: false }];
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push({ hasQuant: false });
+      continue;
+    }
+    if (ch === ')') {
+      const closed = stack.length > 1 ? stack.pop() : { hasQuant: false };
+      let nextIdx = i + 1;
+      let repeating = false;
+      if (pattern[nextIdx] === '+' || pattern[nextIdx] === '*') {
+        repeating = true;
+      } else if (pattern[nextIdx] === '{') {
+        const rest = pattern.slice(nextIdx);
+        const m = rest.match(/^\{(\d+)(?:,(\d*))?\}/);
+        if (m) {
+          const min = Number(m[1]);
+          const max = m[2] === '' ? Infinity : m[2] != null ? Number(m[2]) : min;
+          if (max > 1) repeating = true;
+        }
+      }
+      if (repeating && closed.hasQuant) return true;
+      if (closed.hasQuant || repeating) stack[stack.length - 1].hasQuant = true;
+      continue;
+    }
+    if (ch === '+' || ch === '*') {
+      stack[stack.length - 1].hasQuant = true;
+    } else if (ch === '{') {
+      const m = pattern.slice(i).match(/^\{(\d+)(?:,(\d*))?\}/);
+      if (m) {
+        const min = Number(m[1]);
+        const max = m[2] === '' ? Infinity : m[2] != null ? Number(m[2]) : min;
+        if (max > 1) stack[stack.length - 1].hasQuant = true;
+      }
+    }
+  }
+  return false;
+}
+
 export function compileSearch(query, useRegex) {
   const q = String(query || '').trim();
   if (!q) return { ok: true, active: false, match: () => true };
   if (useRegex) {
+    if (q.length > 200 || hasNestedQuantifier(q)) {
+      return { ok: false, active: true, error: 'Regex pattern too complex (nested quantifiers are disallowed)', match: () => true };
+    }
     try {
       const re = new RegExp(q, 'i');
-      return { ok: true, active: true, match: (text) => re.test(String(text || '')) };
+      return {
+        ok: true,
+        active: true,
+        match: (text) => {
+          const s = String(text || '');
+          return re.test(s.length > 4000 ? s.slice(0, 4000) : s);
+        },
+      };
     } catch (err) {
       return { ok: false, active: true, error: `Invalid regex: ${err.message}`, match: () => true };
     }
@@ -709,6 +859,15 @@ export function filterMatrix(matrix, state) {
   };
 }
 
+function cmpNullableNum(a, b, mult) {
+  const aOk = typeof a === 'number' && Number.isFinite(a);
+  const bOk = typeof b === 'number' && Number.isFinite(b);
+  if (!aOk && !bOk) return 0;
+  if (!aOk) return 1;
+  if (!bOk) return -1;
+  return (a - b) * mult;
+}
+
 export function sortMatrixRows(rows, sortKey, dir = 'asc') {
   const mult = dir === 'desc' ? -1 : 1;
   return [...rows].sort((a, b) => {
@@ -724,15 +883,13 @@ export function sortMatrixRows(rows, sortKey, dir = 'asc') {
     }
     const ca = a.cells[sortKey];
     const cb = b.cells[sortKey];
-    const ra = ca && ca.passRate != null ? ca.passRate : -1;
-    const rb = cb && cb.passRate != null ? cb.passRate : -1;
-    if (ra !== rb) return (ra - rb) * mult;
-    const ta = ca && ca.testsTotal ? ca.testsPassed / ca.testsTotal : -1;
-    const tb = cb && cb.testsTotal ? cb.testsPassed / cb.testsTotal : -1;
-    if (ta !== tb) return (ta - tb) * mult;
-    const da = ca && ca.avgDurationMs != null ? ca.avgDurationMs : Number.MAX_SAFE_INTEGER;
-    const db = cb && cb.avgDurationMs != null ? cb.avgDurationMs : Number.MAX_SAFE_INTEGER;
-    return (da - db) * mult;
+    const rateCmp = cmpNullableNum(ca?.passRate, cb?.passRate, mult);
+    if (rateCmp !== 0) return rateCmp;
+    const ta = ca && ca.testsTotal ? ca.testsPassed / ca.testsTotal : null;
+    const tb = cb && cb.testsTotal ? cb.testsPassed / cb.testsTotal : null;
+    const testCmp = cmpNullableNum(ta, tb, mult);
+    if (testCmp !== 0) return testCmp;
+    return cmpNullableNum(ca?.avgDurationMs, cb?.avgDurationMs, mult);
   });
 }
 
@@ -741,15 +898,16 @@ export function sortRuns(runs, key = 'startedAt', dir = 'desc') {
   return [...runs].sort((a, b) => {
     if (key === 'name') return String(a.name || a.id).localeCompare(String(b.name || b.id)) * mult;
     if (key === 'status') return String(a.status || '').localeCompare(String(b.status || '')) * mult;
+    if (key === 'errors') return ((a.errors || 0) - (b.errors || 0)) * mult;
     if (key === 'solveRate') {
-      const ra = a.attempts ? a.passed / a.attempts : -1;
-      const rb = b.attempts ? b.passed / b.attempts : -1;
-      return (ra - rb) * mult;
+      const va = Math.max(0, (a.attempts || 0) - (a.envErrors ?? a.errors ?? 0));
+      const vb = Math.max(0, (b.attempts || 0) - (b.envErrors ?? b.errors ?? 0));
+      const ra = va ? a.passed / va : null;
+      const rb = vb ? b.passed / vb : null;
+      return cmpNullableNum(ra, rb, mult);
     }
     if (key === 'costUsd') {
-      const ca = typeof a.costUsd === 'number' ? a.costUsd : Number.MAX_SAFE_INTEGER;
-      const cb = typeof b.costUsd === 'number' ? b.costUsd : Number.MAX_SAFE_INTEGER;
-      return (ca - cb) * mult;
+      return cmpNullableNum(a.costUsd, b.costUsd, mult);
     }
     const ta = Date.parse(a.startedAt || 0) || 0;
     const tb = Date.parse(b.startedAt || 0) || 0;
@@ -796,11 +954,14 @@ export function compareColumns(baseMatrix, otherMatrix) {
       const oCell = oRow && oCol ? oRow.cells[oCol.key] : null;
       const mapKey = `${row.scenario.id}::${col.key}`;
 
-      if (!bCell || bCell.attemptCount === 0) {
+      const bValid = bCell ? (bCell.validCount ?? bCell.attemptCount) : 0;
+      const oValid = oCell ? (oCell.validCount ?? oCell.attemptCount) : 0;
+
+      if (!bCell || bValid === 0) {
         badges.set(mapKey, { status: 'missing', delta: null, otherCell: oCell });
         continue;
       }
-      if (!oCell || oCell.attemptCount === 0) {
+      if (!oCell || oValid === 0) {
         badges.set(mapKey, { status: 'new', delta: null, otherCell: null });
         continue;
       }
@@ -864,8 +1025,7 @@ export function buildLeaderboard(runDetailsList) {
         g.hasCost = true;
       }
 
-      const isError = !a.passed && (ENV_ERROR_CATEGORIES.has(a.category) || a.agentReportedError === true);
-      if (isError) {
+      if (isEnvError(a)) {
         g.errors++;
         continue;
       }
@@ -947,12 +1107,12 @@ export function sortLeaderboard(entries, key = 'solveRate', dir = 'desc') {
     if (key === 'attempts') return (a.attempts - b.attempts) * mult;
     if (key === 'errors') return (a.errors - b.errors) * mult;
     if (key === 'medianDurationMs') {
-      return ((a.medianDurationMs ?? Number.MAX_SAFE_INTEGER) - (b.medianDurationMs ?? Number.MAX_SAFE_INTEGER)) * mult;
+      return cmpNullableNum(a.medianDurationMs, b.medianDurationMs, mult);
     }
     if (key === 'costPerSolve') {
-      return ((a.costPerSolve ?? Number.MAX_SAFE_INTEGER) - (b.costPerSolve ?? Number.MAX_SAFE_INTEGER)) * mult;
+      return cmpNullableNum(a.costPerSolve, b.costPerSolve, mult);
     }
-    return ((a.solveRate ?? -1) - (b.solveRate ?? -1)) * mult || (a.attempts - b.attempts) * mult;
+    return cmpNullableNum(a.solveRate, b.solveRate, mult) || (a.attempts - b.attempts) * mult;
   });
 }
 
@@ -960,7 +1120,7 @@ export function sortLeaderboard(entries, key = 'solveRate', dir = 'desc') {
 
 export function neutralizeCsvCell(val) {
   let s = val == null ? '' : String(val);
-  if (/^[=+\-@]/.test(s)) {
+  if (/^[=+\-@\t\r]/.test(s)) {
     s = `'${s}`;
   }
   if (/[",\r\n]/.test(s)) {
@@ -974,7 +1134,7 @@ export function exportMatrixCsv(matrix, visibleColumns, runName = '') {
   const header = ['Run', 'Task ID', 'Task Title', 'Category'];
   for (const col of cols) {
     const label = `${col.agentName} (${col.modelLabel}${col.effortLabel ? ` · ${col.effortLabel}` : ''})`;
-    header.push(`${label} Pass`, `${label} Tests`, `${label} Avg Time`, `${label} Tokens`, `${label} Cost`, `${label} Failures`);
+    header.push(`${label} Pass`, `${label} Errors`, `${label} Tests`, `${label} Avg Time`, `${label} Tokens`, `${label} Cost`, `${label} Failures`);
   }
   const lines = [header.map(neutralizeCsvCell).join(',')];
 
@@ -984,10 +1144,11 @@ export function exportMatrixCsv(matrix, visibleColumns, runName = '') {
     for (const col of cols) {
       const c = row.cells[col.key];
       if (!c || !c.attemptCount) {
-        record.push('', '', '', '', '', '');
+        record.push('', '', '', '', '', '', '');
       } else {
         record.push(
-          `${c.passedCount}/${c.attemptCount}`,
+          `${c.passedCount}/${c.validCount ?? c.attemptCount}`,
+          String(c.envErrorCount ?? 0),
           `${c.testsPassed}/${c.testsTotal}`,
           c.avgDurationMs != null ? fmtDuration(c.avgDurationMs) : '',
           c.totalTokens != null ? String(c.totalTokens) : '',

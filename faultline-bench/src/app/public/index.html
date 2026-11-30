@@ -27,7 +27,7 @@
         <kbd id="picker-kbd" class="kbd">Ctrl K</kbd>
       </button>
       <label class="sr-only" for="theme-select">Color theme</label>
-      <select id="theme-select" class="compact-select" aria-label="Color theme">
+      <select id="theme-select" name="theme" class="compact-select" aria-label="Color theme">
         <option value="auto">Theme: Auto</option>
         <option value="light">Theme: Light</option>
         <option value="dark">Theme: Dark</option>
@@ -59,7 +59,7 @@
       </div>
     </div>
     <div id="cell-dialog-tabs" class="tab-bar" role="tablist" aria-label="Attempt sections"></div>
-    <div id="cell-dialog-body" class="modal-body"></div>
+    <div id="cell-dialog-body" class="modal-body" role="tabpanel" tabindex="0"></div>
     <form id="cell-note-form" class="note-bar" method="dialog">
       <div class="note-rating" role="group" aria-label="Rate attempt">
         <button type="button" id="note-up-btn" class="btn btn-sm" aria-pressed="false" aria-label="Thumbs up">+ Up</button>
@@ -79,7 +79,7 @@
     </div>
     <div class="picker-search-wrap">
       <label class="sr-only" for="picker-search">Filter runs</label>
-      <input id="picker-search" type="search" autocomplete="off" spellcheck="false" placeholder="Filter by run name, ID, or agent…">
+      <input id="picker-search" name="pickerSearch" type="search" autocomplete="off" spellcheck="false" placeholder="Filter by run name, ID, or agent…">
     </div>
     <ul id="picker-list" class="picker-list" role="listbox" aria-label="Available runs"></ul>
   </dialog>
