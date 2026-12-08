@@ -12,7 +12,6 @@ const { detectWebLookup } = require('./websearch');
 // Hash-based folder names and a fixed identity: the task title never appears in the git log or the path.
 // The identity names the tool by design; the task does not.
 const GIT_ID = ['-c', 'user.email=bench@benchmyagent.local', '-c', 'user.name=benchmyagent', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false'];
-const HIDDEN_DIR = '.benchmyagent-hidden';
 const RENDER_TIMEOUT_MS = 30000;
 
 function gradeEnv() {
@@ -69,30 +68,63 @@ function parseTap(out) {
   return { total: total || 0, passed: passed || 0, failed: failed || 0, failures: failures.slice(0, 20), ran: total !== null };
 }
 
+/** Removes // and block comments without touching string contents, so commented-out tests are not counted. */
+function stripComments(source) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === '\\') {
+        out += next || '';
+        i++;
+      } else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') i++;
+      out += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+    out += ch;
+  }
+  return out;
+}
+
 /** The hidden files are trusted, so a static count is enough to notice a suite that never loaded. */
 function expectedTests(dir, files) {
   const tests = [];
-  // `test('name', ...)` and the one-liner `require('node:test')('name', ...)`.
-  const direct = /(?:^|[^.\w$])(?:test|it)\s*\(\s*(['"`])((?:\\.|(?!\1)[\s\S])*)\1/g;
+  // `test('name', ...)`, `test.todo('name', ...)` and the one-liner `require('node:test')('name', ...)`.
+  const direct = /(?:^|[^.\w$])(?:test|it)(?:\.(?:only|skip|todo))?\s*\(\s*(['"`])((?:\\.|(?!\1)[\s\S])*)\1/g;
   const required = /require\(\s*(['"`])node:test\1\s*\)\s*\(\s*(['"`])((?:\\.|(?!\2)[\s\S])*)\2/g;
   for (const file of files) {
-    const source = fs.readFileSync(path.join(dir, file), 'utf8');
-    for (const match of source.matchAll(direct)) tests.push({ file, name: unquote(match[2], match[1]) });
-    for (const match of source.matchAll(required)) tests.push({ file, name: unquote(match[3], match[2]) });
+    const source = stripComments(fs.readFileSync(path.join(dir, file), 'utf8'));
+    for (const match of source.matchAll(direct)) tests.push({ file, name: unquote(match[2]) });
+    for (const match of source.matchAll(required)) tests.push({ file, name: unquote(match[3]) });
   }
   return tests;
 }
 
-function unquote(raw, quote) {
-  let out = raw.replace(/\\([\\'"`])/g, '$1');
-  if (quote === '"') {
-    try {
-      out = JSON.parse(`"${raw}"`);
-    } catch {
-      /* keep the escaped form */
+const SIMPLE_ESCAPES = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0' };
+
+/** One pass, so `'\\n'` (backslash + n in the source) stays backslash + n instead of becoming a newline. */
+function unquote(raw) {
+  return raw.replace(/\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[\s\S])/g, (match, esc) => {
+    if (esc[0] === 'u' || esc[0] === 'x') {
+      const code = parseInt(esc[0] === 'u' && esc[1] === '{' ? esc.slice(2, -1) : esc.slice(1), 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : match;
     }
-  }
-  return out.replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t');
+    return Object.prototype.hasOwnProperty.call(SIMPLE_ESCAPES, esc) ? SIMPLE_ESCAPES[esc] : esc;
+  });
 }
 
 /** Reads the last report line signed with this run's nonce. */
@@ -116,19 +148,33 @@ function signedReport(file, nonce) {
 }
 
 /**
- * Copies hidden tests into the workspace and runs them with node --test.
+ * Copies hidden tests out of the workspace before running them with node --test.
  * The pass/fail answer comes from a custom reporter that writes a nonce-signed JSON
  * report to a private file. stdout is kept only for humans: the child can print TAP,
  * override stdout.write or exit 0, and none of it changes the report.
  */
 async function grade(scenario, workspace) {
   const hiddenSrc = path.join(scenario.dir, 'hidden');
-  const hiddenDst = path.join(workspace, HIDDEN_DIR);
-  rmrf(hiddenDst);
-  fs.cpSync(hiddenSrc, hiddenDst, { recursive: true });
-  const hiddenFiles = fs.readdirSync(hiddenDst).filter((f) => /\.test\.(c?js|mjs)$/.test(f));
-  const files = hiddenFiles.map((f) => path.join(HIDDEN_DIR, f));
+  const hiddenFiles = fs.readdirSync(hiddenSrc).filter((f) => /\.test\.(c?js|mjs)$/.test(f));
   const expected = expectedTests(hiddenSrc, hiddenFiles);
+  // Hidden tests must never exist inside the workspace while agent code runs. Stage them in a fresh
+  // sibling grade dir instead. Hidden fixtures are trusted and use literal `../` requires for the
+  // workspace's code, so rewrite those to absolute workspace paths as they are copied.
+  const gradeDir = fs.mkdtempSync(path.join(path.dirname(workspace), 'grade-'));
+  fs.cpSync(hiddenSrc, gradeDir, { recursive: true });
+  const workspaceRoot = workspace.replace(/\\/g, '/') + '/';
+  for (const name of fs.readdirSync(gradeDir)) {
+    if (!/\.(c?js|mjs)$/.test(name)) continue;
+    const file = path.join(gradeDir, name);
+    if (!fs.statSync(file).isFile()) continue;
+    const source = fs.readFileSync(file, 'utf8');
+    const rewritten = source.replace(/((?<![\w$.])require\s*\(\s*)(['"])\.\.\//g, (match, lead, quote) => {
+      const absolute = workspaceRoot.replaceAll(quote, `\\${quote}`);
+      return `${lead}${quote}${absolute}`;
+    });
+    if (rewritten !== source) fs.writeFileSync(file, rewritten);
+  }
+  const files = hiddenFiles.map((f) => path.join(gradeDir, f));
   const guard = path.join(__dirname, 'grade-guard.js');
   const nonce = crypto.randomBytes(24).toString('hex');
   const privateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grade-'));
@@ -162,7 +208,7 @@ async function grade(scenario, workspace) {
     report = signedReport(reportFile, nonce);
   } finally {
     rmrf(privateDir);
-    rmrf(hiddenDst);
+    rmrf(gradeDir);
   }
 
   const total = expected.length;
@@ -176,12 +222,14 @@ async function grade(scenario, workspace) {
     if (failed === 0) integrity.push(`test process exited ${r.code} without a failing test`);
   }
 
+  let matched = 0;
   let passed = 0;
   const failures = [];
   if (report) {
     const seen = new Map();
     for (const test of report.tests) {
       if (!names.has(test.name)) continue; // the per-file node:test event, or agent-added noise
+      matched++;
       seen.set(test.name, (seen.get(test.name) || 0) + 1);
       if (test.ok && !test.skip) passed++;
       else failures.push(test.name);
@@ -199,7 +247,9 @@ async function grade(scenario, workspace) {
     passed: Math.min(passed, total),
     failed,
     failures: [...new Set(failures)].slice(0, 20),
-    ran: Boolean(report),
+    // A module that throws at require() time makes node report only a file-level failure: no expected
+    // test name ever appears, which is broken code, not failing behaviour.
+    ran: matched > 0,
     timedOut: Boolean(r && r.timedOut),
     output: output.slice(-20000),
   };
@@ -428,4 +478,4 @@ async function renderReferences(scenarios, outDir) {
   return refs;
 }
 
-module.exports = { runBenchmark, runAttempt, renderReferences, parseTap, classify, CATEGORY_LABEL };
+module.exports = { runBenchmark, runAttempt, renderReferences, parseTap, classify, expectedTests, CATEGORY_LABEL };

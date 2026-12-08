@@ -21,12 +21,47 @@ const NONCE = process.env.BENCHMYAGENT_GRADE_NONCE || '';
 // Node sets this only in the per-test-file child ('child' / 'child-v8'), never in the runner itself.
 const IS_TEST_CHILD = /^child/.test(process.env.NODE_TEST_CONTEXT || '');
 
+// Captured before any agent code runs: the guards below must not depend on globals agent code can replace.
+// Error.prepareStackTrace/captureStackTrace are locked later, so a spoofed formatter cannot claim the caller
+// is node internals and get process.exit et al. waved through.
+const ORIGINAL_PREPARE_STACK_TRACE = Error.prepareStackTrace;
+const ORIGINAL_CAPTURE_STACK_TRACE = Error.captureStackTrace;
+let siteSink = null;
+
+function formatStack(error, sites) {
+  if (siteSink) siteSink.push(...sites);
+  if (typeof ORIGINAL_PREPARE_STACK_TRACE === 'function') {
+    try {
+      return ORIGINAL_PREPARE_STACK_TRACE(error, sites);
+    } catch {
+      /* fall back to the default shape below */
+    }
+  }
+  let head = 'Error';
+  try {
+    head = `${error.name}: ${error.message}`;
+  } catch {
+    /* keep the default header */
+  }
+  return [head, ...sites.map((site) => `    at ${site}`)].join('\n');
+}
+
 function callerIsNodeInternals() {
-  const stack = new Error().stack || '';
+  const sites = [];
+  const previous = siteSink;
+  siteSink = sites;
+  try {
+    const holder = {};
+    ORIGINAL_CAPTURE_STACK_TRACE(holder, callerIsNodeInternals);
+    void holder.stack; // formats on access, filling `sites`
+  } finally {
+    siteSink = previous;
+  }
   const guardFile = __filename.replace(/\\/g, '/');
-  for (const line of stack.split('\n').slice(1)) {
-    if (line.replace(/\\/g, '/').includes(guardFile)) continue;
-    return /(?:^|[\s(])(?:node:internal[\\/]|node:test|node:assert)/.test(line);
+  for (const site of sites) {
+    const file = String(site.getFileName() || site.getScriptNameOrSourceURL() || '').replace(/\\/g, '/');
+    if (file === guardFile) continue;
+    return /^(?:node:internal[\\/]|node:test(?:[\\/]|$)|node:assert(?:[\\/]|$))/.test(file);
   }
   return false;
 }
@@ -164,6 +199,13 @@ function protectTestChild() {
       throw new Error('setUncaughtExceptionCaptureCallback() is disabled while hidden tests are running');
     });
   }
+
+  // The guard reads stacks through the captured originals; make sure nobody can swap them at runtime.
+  lock(Error, 'prepareStackTrace', formatStack);
+  lock(Error, 'captureStackTrace', ORIGINAL_CAPTURE_STACK_TRACE);
+  // Agent code must not impersonate the test child or intercept its IPC with the parent runner.
+  lock(process, 'send', process.send);
+  lock(process, 'channel', process.channel);
 }
 
 if (IS_TEST_CHILD) protectTestChild();
@@ -178,7 +220,8 @@ module.exports = async function* gradeReporter(source) {
         tests.push({
           name: data.name,
           ok: event.type === 'test:pass',
-          skip: Boolean(data.skip || (data.details && data.details.skip)),
+          // todo is a promise to do it later, not a pass; only an unhidden, unskipped success counts.
+          skip: Boolean(data.skip || (data.details && data.details.skip) || data.todo || (data.details && data.details.todo)),
         });
       }
     }
