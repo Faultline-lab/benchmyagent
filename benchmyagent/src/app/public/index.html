@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f9f9f9">
+  <title>benchmyagent</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="brand" href="#/runs" translate="no">benchmyagent</a>
+      <nav class="topnav" aria-label="Primary">
+        <a href="#/runs" data-nav="runs">Runs</a>
+        <a href="#/new" data-nav="new">New Run</a>
+        <a href="#/leaderboard" data-nav="leaderboard">Leaderboard</a>
+        <a href="#/compare" data-nav="compare">Compare</a>
+      </nav>
+    </div>
+    <div class="topbar-right">
+      <button type="button" id="run-picker-btn" class="btn btn-ghost btn-sm" aria-label="Open run switcher">
+        <span>Switch Run</span>
+        <kbd id="picker-kbd" class="kbd">Ctrl K</kbd>
+      </button>
+      <label class="sr-only" for="theme-select">Color theme</label>
+      <select id="theme-select" name="theme" class="compact-select" aria-label="Color theme">
+        <option value="auto">Theme: Auto</option>
+        <option value="light">Theme: Light</option>
+        <option value="dark">Theme: Dark</option>
+      </select>
+    </div>
+  </header>
+
+  <div id="conn-banner" class="conn-banner" role="alert" hidden>
+    <span id="conn-banner-text">Connection to local server lost.</span>
+    <button type="button" id="conn-retry-btn" class="btn btn-sm">Retry</button>
+  </div>
+
+  <main id="main" tabindex="-1"></main>
+  <div id="live-status" class="sr-only" aria-live="polite"></div>
+
+  <dialog id="cell-dialog" class="modal modal-lg" aria-labelledby="cell-dialog-title">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <h2 id="cell-dialog-title">Attempt Details</h2>
+        <p id="cell-dialog-sub" class="muted"></p>
+      </div>
+      <div class="modal-head-actions">
+        <div class="rep-switcher" role="group" aria-label="Attempt repeat switcher">
+          <button type="button" id="rep-prev-btn" class="btn btn-sm" aria-label="Previous repeat">←</button>
+          <span id="rep-label" class="rep-label tabular">1 / 1</span>
+          <button type="button" id="rep-next-btn" class="btn btn-sm" aria-label="Next repeat">→</button>
+        </div>
+        <button type="button" id="cell-dialog-close" class="btn btn-ghost btn-sm" aria-label="Close dialog">✕</button>
+      </div>
+    </div>
+    <div id="cell-dialog-tabs" class="tab-bar" role="tablist" aria-label="Attempt sections"></div>
+    <div id="cell-dialog-body" class="modal-body" role="tabpanel" tabindex="0"></div>
+    <form id="cell-note-form" class="note-bar" method="dialog">
+      <div class="note-rating" role="group" aria-label="Rate attempt">
+        <button type="button" id="note-up-btn" class="btn btn-sm" aria-pressed="false" aria-label="Thumbs up">+ Up</button>
+        <button type="button" id="note-down-btn" class="btn btn-sm" aria-pressed="false" aria-label="Thumbs down">- Down</button>
+      </div>
+      <label class="sr-only" for="note-comment">Note comment</label>
+      <input id="note-comment" name="comment" type="text" maxlength="2000" autocomplete="off" placeholder="Add a note about this attempt…">
+      <button type="submit" id="note-save-btn" class="btn btn-primary btn-sm">Save Note</button>
+      <span id="note-status" class="muted note-status" aria-live="polite"></span>
+    </form>
+  </dialog>
+
+  <dialog id="picker-dialog" class="modal modal-sm" aria-labelledby="picker-dialog-title">
+    <div class="modal-head">
+      <h2 id="picker-dialog-title">Switch Run</h2>
+      <button type="button" id="picker-close-btn" class="btn btn-ghost btn-sm" aria-label="Close run switcher">✕</button>
+    </div>
+    <div class="picker-search-wrap">
+      <label class="sr-only" for="picker-search">Filter runs</label>
+      <input id="picker-search" name="pickerSearch" type="search" autocomplete="off" spellcheck="false" placeholder="Filter by run name, ID, or agent…">
+    </div>
+    <ul id="picker-list" class="picker-list" role="listbox" aria-label="Available runs"></ul>
+  </dialog>
+
+  <dialog id="confirm-dialog" class="modal modal-xs" aria-labelledby="confirm-dialog-title">
+    <div class="modal-head">
+      <h2 id="confirm-dialog-title">Confirm Action</h2>
+    </div>
+    <p id="confirm-dialog-body" class="confirm-body"></p>
+    <div class="confirm-actions">
+      <button type="button" id="confirm-cancel-btn" class="btn">Cancel</button>
+      <button type="button" id="confirm-ok-btn" class="btn btn-danger">Stop Run</button>
+    </div>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

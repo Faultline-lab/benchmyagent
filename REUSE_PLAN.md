@@ -1,16 +1,16 @@
-# Faultline Bench: reuse plan
+# benchmyagent: reuse plan
 
 Written 2026-11-20 after reading the seven reference repositories in `references/` (shallow clones, unmodified).
 
 ## Decision in one paragraph
 
 We reuse **knowledge, not code**. The references are Python projects with Docker, YAML configs and large
-dependency trees, built for research teams. Faultline Bench v1 must install in one command and start in under a
+dependency trees, built for research teams. benchmyagent v1 must install in one command and start in under a
 minute, so it is a zero-dependency Node.js CLI, a different stack from every reference. What we took from them
 is the hard-won interface knowledge: exact headless flags for each agent CLI, the shape of each CLI's JSON usage
 output, and process quirks that cause hangs. Everything else (runner, grading, scenarios, report) is written
 from scratch. No code, tasks or datasets were copied, so no third-party license obligations apply. Credits are
-in `faultline-bench/NOTICE.md`.
+in `benchmyagent/NOTICE.md`.
 
 ## Licenses found
 

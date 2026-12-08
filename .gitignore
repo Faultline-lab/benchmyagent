@@ -1,6 +1,7 @@
 references/
 test-runs/
-faultline-results/
+benchmyagent-results/
 node_modules/
 .aes/
 *.tgz
+benchmyagent/test/.tmp-*/
