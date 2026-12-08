@@ -18,5 +18,5 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - name: Test
-        working-directory: faultline-bench
+        working-directory: benchmyagent
         run: npm test
