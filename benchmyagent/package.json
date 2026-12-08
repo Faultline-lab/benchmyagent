@@ -1,6 +1,6 @@
 {
   "name": "benchmyagent",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Find the best AI coding agent for your codebase. One command opens a local app that runs Claude Code, Codex, Gemini CLI, OpenCode and more on the same tasks.",
   "license": "MIT",
   "homepage": "https://github.com/Faultline-lab/benchmyagent",
