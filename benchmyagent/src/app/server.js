@@ -517,7 +517,7 @@ async function start(options = {}) {
     token,
     openUrl,
     port,
-    close() {
+    async close() {
       if (agentTimer) clearInterval(agentTimer);
       for (const client of clients) {
         try {
@@ -527,11 +527,17 @@ async function start(options = {}) {
         }
       }
       clients.clear();
-      store.close();
-      return new Promise((resolve) => {
+      const closed = new Promise((resolve) => {
         server.close(() => resolve());
         if (server.closeAllConnections) server.closeAllConnections();
       });
+      // The run child may still own its folder; wait for store.close() to kill
+      // it and persist run.json before resolving, but close the listener either way.
+      try {
+        await store.close();
+      } finally {
+        await closed;
+      }
     },
   };
 }
