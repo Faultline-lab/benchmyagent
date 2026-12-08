@@ -3,6 +3,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pipeline } = require('node:stream');
 const crypto = require('node:crypto');
 const { openInBrowser } = require('../util');
 const { AGENTS, BUILTIN, detectAgents } = require('../agents');
@@ -118,6 +119,7 @@ async function start(options = {}) {
   const token = crypto.randomBytes(32).toString('hex');
   const store = createStore({ dir, cliPath });
   const clients = new Set();
+  const streams = new Set();
   let port = 0;
 
   const agentIds = new Set([...AGENTS, ...BUILTIN].map((a) => a.id));
@@ -250,6 +252,15 @@ async function start(options = {}) {
     return { note: { agent: body.agent, scenario: body.scenario, rep: body.rep, rating, comment } };
   }
 
+  // pipeline destroys the read stream when the response closes mid-transfer, so an
+  // aborted download cannot leave the file handle open and lock the folder on Windows.
+  function streamFile(res, file) {
+    const stream = fs.createReadStream(file);
+    streams.add(stream);
+    stream.on('close', () => streams.delete(stream));
+    pipeline(stream, res, () => {});
+  }
+
   function serveApp(req, res, pathname) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Method not allowed');
     const relative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
@@ -285,9 +296,7 @@ async function start(options = {}) {
     };
     res.writeHead(200, headers);
     if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(real)
-      .on('error', () => res.destroy())
-      .pipe(res);
+    streamFile(res, real);
   }
 
   function serveRunFile(req, res, id, relative) {
@@ -324,9 +333,7 @@ async function start(options = {}) {
       'Cache-Control': 'no-store',
     });
     if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(real)
-      .on('error', () => res.destroy())
-      .pipe(res);
+    streamFile(res, real);
   }
 
   function serveEvents(req, res, id) {
@@ -538,6 +545,17 @@ async function start(options = {}) {
       } finally {
         await closed;
       }
+      // Every response is gone by now; wait for its read stream's file handle to
+      // close too, so the served folder can be deleted as soon as close() resolves.
+      await Promise.all(
+        [...streams].map(
+          (stream) =>
+            new Promise((resolve) => {
+              stream.once('close', resolve);
+              stream.destroy();
+            })
+        )
+      );
     },
   };
 }
