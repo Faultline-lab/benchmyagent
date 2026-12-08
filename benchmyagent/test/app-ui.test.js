@@ -43,14 +43,15 @@ function listPublicFiles(dir) {
 
 // ---------- Static & Security / CSP checks ----------
 
-test('public assets exist, have token meta, no innerHTML, no external URLs, no inline script/style', () => {
+test('public assets exist, have no token meta, no innerHTML, no external URLs, no inline script/style', () => {
   const required = ['index.html', 'app.css', 'app.js', 'lib.js'];
   for (const name of required) {
     assert.ok(fs.existsSync(path.join(PUBLIC_DIR, name)), `Missing required file src/app/public/${name}`);
   }
 
   const indexHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
-  assert.match(indexHtml, /<meta\s+name="benchmyagent-token"\s+content="__TOKEN__"\s*\/?>/i, 'index.html must contain benchmyagent-token meta with __TOKEN__');
+  assert.equal(/benchmyagent-token/i.test(indexHtml), false, 'index.html must not contain the access token');
+  assert.equal(indexHtml.includes('__TOKEN__'), false, 'index.html must not contain a token placeholder');
 
   // No inline <script> (only external src= scripts with empty inner content) and no inline <style>
   const scriptTags = [...indexHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
@@ -485,7 +486,7 @@ test('lib: CSV cell neutralisation (= + - @) and export', async () => {
 
 // ---------- Fixture server + SSE + static serving test ----------
 
-test('fixture server serves public UI, replaces __TOKEN__, and streams SSE events', async (t) => {
+test('fixture server serves public UI, never injects a token, and streams SSE events', async (t) => {
   const TEST_TOKEN = 'test-benchmyagent-token-123';
   let savedNote = null;
   let savedName = null;
@@ -561,8 +562,7 @@ test('fixture server serves public UI, replaces __TOKEN__, and streams SSE event
       return res.end('not found');
     }
     const ext = path.extname(filePath);
-    let body = fs.readFileSync(filePath, 'utf8');
-    if (relPath === 'index.html') body = body.replace('__TOKEN__', TEST_TOKEN);
+    const body = fs.readFileSync(filePath, 'utf8');
     res.writeHead(200, {
       'Content-Type': mime[ext] || 'application/octet-stream',
       'Content-Security-Policy': "default-src 'self'",
@@ -577,7 +577,8 @@ test('fixture server serves public UI, replaces __TOKEN__, and streams SSE event
   const htmlRes = await fetch(`${base}/`);
   assert.equal(htmlRes.status, 200);
   const html = await htmlRes.text();
-  assert.match(html, new RegExp(`<meta\\s+name="benchmyagent-token"\\s+content="${TEST_TOKEN}"`, 'i'));
+  assert.equal(html.includes(TEST_TOKEN), false, 'served HTML must not contain the token');
+  assert.equal(html.includes('__TOKEN__'), false, 'served HTML must not contain a token placeholder');
 
   for (const asset of ['/app.css', '/app.js', '/lib.js']) {
     const r = await fetch(`${base}${asset}`);
@@ -627,7 +628,7 @@ test('fixture server serves public UI, replaces __TOKEN__, and streams SSE event
 
 // ---------- Minimal Mock DOM Harness for app.js tests ----------
 
-function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
+function createMockDom(initialHash = '#/runs', { platform = 'Win32', token = 'tok-1' } = {}) {
   class MockNode {
     constructor(nodeType, text = '') {
       this.nodeType = nodeType;
@@ -774,7 +775,6 @@ function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
 
   const docEl = makeEl('html');
   const body = makeEl('body');
-  const tokenMeta = makeEl('meta', null, { name: 'benchmyagent-token', content: 'tok-1' });
   const themeMeta = makeEl('meta', null, { name: 'theme-color', content: '#f7f7f8' });
   const topnav = makeEl('nav', null, { class: 'topnav' });
   for (const nav of ['runs', 'new', 'leaderboard', 'compare']) {
@@ -842,7 +842,6 @@ function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
       return walk(body);
     },
     querySelector(sel) {
-      if (sel.includes('benchmyagent-token')) return tokenMeta;
       if (sel.includes('theme-color')) return themeMeta;
       return body.querySelector(sel);
     },
@@ -850,8 +849,13 @@ function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
   };
 
   const windowListeners = new Map();
+  const locationObj = {
+    pathname: '/',
+    search: token ? `?token=${encodeURIComponent(token)}` : '',
+    hash: initialHash,
+  };
   const windowObj = {
-    location: { hash: initialHash },
+    location: locationObj,
     innerWidth: 1280,
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     addEventListener(ev, fn) {
@@ -868,20 +872,40 @@ function createMockDom(initialHash = '#/runs', { platform = 'Win32' } = {}) {
   };
   const historyObj = {
     replaceState(_s, _t, url) {
-      windowObj.location.hash = url;
+      const resolved = new URL(String(url || ''), 'http://127.0.0.1/');
+      locationObj.pathname = resolved.pathname;
+      locationObj.search = resolved.search;
+      locationObj.hash = resolved.hash;
     },
+  };
+  const sessionData = new Map();
+  const sessionStorageObj = {
+    getItem: (k) => (sessionData.has(String(k)) ? sessionData.get(String(k)) : null),
+    setItem: (k, v) => sessionData.set(String(k), String(v)),
+    removeItem: (k) => sessionData.delete(String(k)),
   };
   const navigatorObj = { platform, userAgent: platform };
   const setHash = (next) => {
     windowObj.location.hash = next;
     windowObj.dispatchEvent({ type: 'hashchange' });
   };
-  return { document, window: windowObj, history: historyObj, navigator: navigatorObj, mainEl, body, pickerKbd, skipLink, setHash };
+  return {
+    document,
+    window: windowObj,
+    history: historyObj,
+    navigator: navigatorObj,
+    sessionStorage: sessionStorageObj,
+    mainEl,
+    body,
+    pickerKbd,
+    skipLink,
+    setHash,
+  };
 }
 
-async function mountApp({ hash = '#/runs', routes = {}, platform = 'Win32' } = {}) {
+async function mountApp({ hash = '#/runs', routes = {}, platform = 'Win32', token = 'tok-1' } = {}) {
   const lib = await loadLib();
-  const dom = createMockDom(hash, { platform });
+  const dom = createMockDom(hash, { platform, token });
   const chartsCode = fs.readFileSync(path.join(PUBLIC_DIR, 'charts.js'), 'utf8')
     .replace(/^import\s+[\s\S]*?from\s+['"][^'"]+['"];\s*/gm, '')
     .replace(/^export\s+(?=(?:async\s+)?function)/gm, '');
@@ -910,6 +934,14 @@ async function mountApp({ hash = '#/runs', routes = {}, platform = 'Win32' } = {
       return { ok: false, status: 404, json: async () => ({ error: 'not found' }), text: async () => 'not found' };
     }
     const val = typeof routes[key] === 'function' ? await routes[key](key, options) : routes[key];
+    if (val && val.__httpError) {
+      return {
+        ok: false,
+        status: val.status || 500,
+        json: async () => ({ error: val.error || `Request failed (${val.status || 500})` }),
+        text: async () => '',
+      };
+    }
     return { ok: true, status: 200, json: async () => val, text: async () => (typeof val === 'string' ? val : String(val)) };
   };
 
@@ -986,6 +1018,7 @@ async function mountApp({ hash = '#/runs', routes = {}, platform = 'Win32' } = {
     window: dom.window,
     history: dom.history,
     navigator: dom.navigator,
+    sessionStorage: dom.sessionStorage,
     localStorage: { getItem: () => null, setItem: () => {} },
     fetch: fetchMock,
     EventSource: MockEventSource,
@@ -1778,6 +1811,53 @@ test('M8: Escape closes the confirm dialog exactly once; reopening sends one sto
   assert.equal(stops.length, 1, 'only the visible confirm handler may fire');
 });
 
+test('the token travels from the launch link to sessionStorage and every API header', async () => {
+  const mounted = await mountApp({ hash: '#/runs', token: 'tok-link' });
+  assert.equal(mounted.window.location.search, '', 'the token must be removed from the address bar');
+  assert.equal(mounted.sessionStorage.getItem('benchmyagent-token'), 'tok-link');
+  const calls = mounted.fetchCalls.filter((c) => c.url.startsWith('/api/'));
+  assert.ok(calls.length > 0);
+  for (const call of calls) {
+    assert.equal(call.options.headers['X-Benchmyagent-Token'], 'tok-link', `${call.url} did not send the token`);
+  }
+});
+
+test('without a token the app explains how to open it and makes no API calls', async () => {
+  const mounted = await mountApp({ hash: '#/runs', token: '', routes: { '/api/runs': [] } });
+  assert.ok(mounted.mainEl.textContent.includes('Open the link printed in your terminal'));
+  assert.equal(mounted.fetchCalls.length, 0);
+});
+
+test('M8b: a failed stop shows the server error in the connection banner', async () => {
+  const mounted = await mountApp({
+    hash: '#/runs/run-m8b',
+    routes: {
+      '/api/runs': [{ id: 'run-m8b', name: 'Stop', status: 'running' }],
+      '/api/runs/run-m8b': {
+        status: 'running',
+        name: 'Stop',
+        agents: [{ id: 'a', name: 'A' }],
+        scenarios: [{ id: 's', title: 'S' }],
+        repeat: 1,
+        total: 1,
+        finished: 0,
+        events: [],
+        notes: [],
+      },
+      '/api/runs/run-m8b/stop': { __httpError: true, status: 500, error: 'stop failed' },
+    },
+  });
+  mounted.mainEl
+    .querySelectorAll('button')
+    .find((b) => b.textContent === 'Stop Run')
+    .click();
+  mounted.document.getElementById('confirm-ok-btn').click();
+  await mounted.flush(200);
+  const banner = mounted.document.getElementById('conn-banner');
+  assert.equal(banner.hidden, false, 'the failed stop must not fail silently');
+  assert.match(mounted.document.getElementById('conn-banner-text').textContent, /stop failed/);
+});
+
 test('M4: stopped partial cells are partial (not running) and dialog says not run', async () => {
   const lib = await loadLib();
   const matrix = lib.buildMatrix({
@@ -2146,10 +2226,10 @@ test('L10: stale diff/log responses cannot render under the wrong repeat', async
         },
         notes: [],
       },
-      '/api/runs/run-l10/files/attempts/rep1.diff': () => rep1Diff,
-      '/api/runs/run-l10/files/attempts/rep2.diff': () => new Promise(() => {}),
-      '/api/runs/run-l10/files/attempts/rep1.log': () => new Promise(() => {}),
-      '/api/runs/run-l10/files/attempts/rep2.log': () => rep2Log,
+      '/api/runs/run-l10/files/attempts/rep1.diff?token=tok-1': () => rep1Diff,
+      '/api/runs/run-l10/files/attempts/rep2.diff?token=tok-1': () => new Promise(() => {}),
+      '/api/runs/run-l10/files/attempts/rep1.log?token=tok-1': () => new Promise(() => {}),
+      '/api/runs/run-l10/files/attempts/rep2.log?token=tok-1': () => rep2Log,
     },
   });
   mounted.mainEl.querySelector('.cell-btn').click();
