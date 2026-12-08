@@ -248,7 +248,7 @@ async function startRun(server, body) {
     const attempt = await postJson('/api/runs', body, { token: server.token, base: server.url });
     return attempt.status === 409 ? null : attempt;
   }, 'POST /api/runs');
-  if (res.status < 200 || res.status >= 300) {
+  if (res.status !== 201) {
     throw new Error(`POST /api/runs -> HTTP ${res.status}: ${res.body.slice(0, 300)}`);
   }
   return JSON.parse(res.body);
