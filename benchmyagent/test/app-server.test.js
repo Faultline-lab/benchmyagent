@@ -20,6 +20,7 @@ let cliPath;
 let server;
 let symlinkPath = null;
 let originalPath;
+const runPids = new Set();
 
 function fakeCli() {
   return `'use strict';
@@ -225,7 +226,7 @@ function openSse(pathname) {
   });
 }
 
-async function waitFor(fn, label, timeoutMs = 10000) {
+async function waitFor(fn, label, timeoutMs = process.platform === 'win32' ? 30000 : 10000) {
   const until = Date.now() + timeoutMs;
   let last;
   while (Date.now() < until) {
@@ -247,6 +248,22 @@ function alive(pid) {
   } catch (err) {
     return err.code === 'EPERM';
   }
+}
+
+function trackPids(...pids) {
+  for (const pid of pids) if (Number.isInteger(pid) && pid > 0) runPids.add(pid);
+}
+
+// A done run can still have a live child for a moment on Windows; the next
+// POST /api/runs answers 409 "A run is still stopping" until it exits.
+async function waitForDone(id, label) {
+  const row = await waitFor(async () => {
+    const detail = await getJson(`/api/runs/${id}`);
+    return detail.json.status === 'done' ? detail.json : null;
+  }, label);
+  trackPids(row.pid);
+  await waitFor(() => !row.pid || !alive(row.pid), `${label} child to exit`);
+  return row;
 }
 
 // test/index.js runs each test file in its own process, so the temporary PATH set in
@@ -443,8 +460,9 @@ before(async () => {
 
 after(async () => {
   if (server) await server.close();
+  if (runPids.size) await waitFor(() => [...runPids].every((pid) => !alive(pid)), 'fake run children to exit');
   if (originalPath !== undefined) process.env.PATH = originalPath;
-  if (root) fs.rmSync(root, { recursive: true, force: true });
+  if (root) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 test('serves agents, scenarios and the app shell with CSP and no token', async () => {
@@ -613,10 +631,7 @@ test('starts a run, lists it, and replays then follows its SSE stream', async ()
     [0, 1, 2, 3, 4]
   );
 
-  await waitFor(async () => {
-    const detail = await getJson(`/api/runs/${id}`);
-    return detail.json.status === 'done';
-  }, 'run to finish');
+  await waitForDone(id, 'run to finish');
 
   const replay = await collectSse(`/api/runs/${id}/events`, { count: 5 });
   assert.equal(replay.timedOut, false);
@@ -645,6 +660,7 @@ test('returns 409 while a run is active and stop kills the whole child tree', as
   const pidsFile = path.join(dataDir, id, 'pids.json');
   await waitFor(() => fs.existsSync(pidsFile), 'fake child pids');
   const pids = JSON.parse(fs.readFileSync(pidsFile, 'utf8'));
+  trackPids(pids.child, pids.grandchild);
 
   const second = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
   assert.equal(second.status, 409);
@@ -785,11 +801,12 @@ test('starts cost at null and counts agent/environment errors', async () => {
   const stored = JSON.parse(fs.readFileSync(path.join(dataDir, id, 'run.json'), 'utf8'));
   assert.equal(stored.serverPid, process.pid);
   assert.ok(Number.isInteger(stored.pid) && stored.pid > 0);
+  trackPids(stored.pid);
 
   const early = (await getJson('/api/runs')).json.find((r) => r.id === id);
   assert.equal(early.costUsd, null);
 
-  await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.status === 'done', 'no-cost run to finish');
+  await waitForDone(id, 'no-cost run to finish');
   const row = (await getJson('/api/runs')).json.find((r) => r.id === id);
   assert.equal(row.costUsd, null);
   assert.equal(row.errors, 1);
@@ -800,7 +817,7 @@ test('takes agent model and effort from attempt-end events, null when attempts d
   writeControl({ startDelayMs: 0, endDelayMs: 0, models: ['model-a'], efforts: ['high'] });
   let created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
   let { id } = JSON.parse(created.body);
-  await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.status === 'done', 'same-model run');
+  await waitForDone(id, 'same-model run');
   let row = (await getJson('/api/runs')).json.find((r) => r.id === id);
   assert.equal(row.agents[0].model, 'model-a');
   assert.equal(row.agents[0].effort, 'high');
@@ -808,7 +825,7 @@ test('takes agent model and effort from attempt-end events, null when attempts d
   writeControl({ startDelayMs: 0, endDelayMs: 0, attemptGapMs: 20, models: ['model-a', 'model-b'], efforts: ['high', 'low'] });
   created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 2 });
   ({ id } = JSON.parse(created.body));
-  await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.status === 'done', 'mixed-model run');
+  await waitForDone(id, 'mixed-model run');
   row = (await getJson('/api/runs')).json.find((r) => r.id === id);
   assert.equal(row.agents[0].model, null);
   assert.equal(row.agents[0].effort, null);
@@ -832,7 +849,7 @@ test('tails events incrementally, keeping a torn UTF-8 line until it is complete
   let detail = await getJson(`/api/runs/${id}`);
   assert.equal(detail.json.attempts, 0, 'a torn line must not be applied');
 
-  await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.status === 'done', 'torn run to finish');
+  await waitForDone(id, 'torn run to finish');
   detail = await getJson(`/api/runs/${id}`);
   assert.equal(detail.json.attempts, 1);
   assert.equal(detail.json.agents[0].model, 'café-1');
@@ -966,6 +983,8 @@ test('a late run-end does not turn a stopping run back into done', async () => {
   await delay(300);
   detail = await getJson(`/api/runs/${id}`);
   assert.equal(detail.json.status, 'stopped');
+  trackPids(detail.json.pid);
+  await waitFor(() => !detail.json.pid || !alive(detail.json.pid), 'stopped run child to exit');
 });
 
 test(
@@ -978,6 +997,7 @@ test(
     const pidsFile = path.join(dataDir, id, 'pids.json');
     await waitFor(() => fs.existsSync(pidsFile), 'graceful child pids');
     const pids = JSON.parse(fs.readFileSync(pidsFile, 'utf8'));
+    trackPids(pids.child, pids.grandchild);
 
     const stopped = await postJson(`/api/runs/${id}/stop`, {});
     assert.equal(stopped.status, 200);
@@ -1120,6 +1140,7 @@ test('close() stops the active run and persists it as stopped', async () => {
   const pidsFile = path.join(closeDir, id, 'pids.json');
   await waitFor(() => fs.existsSync(pidsFile), 'close-test child pids');
   const pids = JSON.parse(fs.readFileSync(pidsFile, 'utf8'));
+  trackPids(pids.child, pids.grandchild);
 
   await second.close();
   await waitFor(() => !alive(pids.child) && !alive(pids.grandchild), 'close to kill the process tree', 15000);
@@ -1150,5 +1171,7 @@ test('close() keeps a run done when its run-end already landed', async () => {
     await third.close();
   }
   const run = JSON.parse(fs.readFileSync(path.join(closeDir, id, 'run.json'), 'utf8'));
+  trackPids(run.pid);
+  await waitFor(() => !run.pid || !alive(run.pid), 'done close run child to exit');
   assert.equal(run.status, 'done');
 });
