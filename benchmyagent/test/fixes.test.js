@@ -42,7 +42,7 @@ test('(a) exit 0 + reported error + no changes -> agent_error with reason', asyn
   assert.match(r.reason, /reported an error/);
 });
 
-test('(c) Node 18.18 is rejected with the required version', () => {
+test('(c) Node 19.9 is rejected with the required version', () => {
   // process.versions is read-only, so run the bin script against a fake process.
   const src = fs.readFileSync(BIN, 'utf8').replace(/^#!.*/, '');
   const run = (version) => {
@@ -59,11 +59,11 @@ test('(c) Node 18.18 is rejected with the required version', () => {
     }
     return { exit: null, err };
   };
-  const old = run('18.18.2');
+  const old = run('19.9.0');
   assert.strictEqual(old.exit, 1);
-  assert.match(old.err, /18\.19/);
-  assert.strictEqual(run('18.19.0').exit, null);
-  assert.strictEqual(run('20.1.0').exit, null);
+  assert.match(old.err, /Node\.js 20/);
+  assert.strictEqual(run('20.0.0').exit, null);
+  assert.strictEqual(run('22.1.0').exit, null);
 });
 
 // Runs runBenchmark in a child, signals it once the agent is up. Temp dirs are redirected into `sysTmp`.

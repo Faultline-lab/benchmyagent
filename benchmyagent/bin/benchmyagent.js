@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 'use strict';
 
-const [major, minor] = process.versions.node.split('.').map(Number);
-if (major < 18 || (major === 18 && minor < 19)) {
-  console.error(`benchmyagent needs Node.js 18.19 or newer (you have ${process.versions.node}).`);
+const [major] = process.versions.node.split('.').map(Number);
+if (major < 20) {
+  console.error(`benchmyagent needs Node.js 20 or newer (you have ${process.versions.node}).`);
   process.exit(1);
 }
 

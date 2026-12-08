@@ -4,7 +4,7 @@ benchmyagent is a free, open-source tool that runs AI coding agents on the same 
 
 ## Quick start
 
-You need Node.js 18.19 or newer, git, and at least one agent command-line tool installed and signed in.
+You need Node.js 20 or newer, git, and at least one agent command-line tool installed and signed in.
 
 ```bash
 npx benchmyagent

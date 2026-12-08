@@ -15,7 +15,7 @@ async function loadLib() {
   try {
     return await import(pathToFileURL(libPath).href);
   } catch (err) {
-    // Fallback for Node 18.19 CJS packages if import() rejects ESM syntax in .js without "type":"module".
+    // Fallback for Node versions where import() rejects ESM syntax in a .js file without "type":"module".
     if (err && (err.code === 'ERR_UNKNOWN_FILE_EXTENSION' || err instanceof SyntaxError)) {
       const code = fs.readFileSync(libPath, 'utf8').replace(/^export\s+(?=(?:async\s+)?function|const|let|var)/gm, '');
       const names = [...code.matchAll(/^(?:async\s+)?function\s+([A-Za-z0-9_$]+)/gm)].map((m) => m[1]);
