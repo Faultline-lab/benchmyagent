@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-08
+
+### Changed
+
+- Renamed from Faultline Bench to benchmyagent. `npx benchmyagent` opens the local app in your browser; the old terminal flow is behind `--cli`.
+- Node.js 20 or newer is required.
+- Shorter README.
+- The agent prompt no longer names the tool or calls the run an evaluation, and asks agents not to search the web. Claude Code runs with its web tools disabled.
+- Agents no longer see the task id in their folder name or git history; the fixed git identity names the tool.
+- *Consistent* is renamed *Same result every run*.
+- The README presents the local app as the main way to use benchmyagent, lists 9 tasks and the current report sections, documents `--effort`, and states the auto-approve, repeat and loopback facts.
+
 ### Added
 
 - `visual` suite with three scenarios whose result you can see: a spinning-hexagon physics simulation, a four-stroke engine simulator and a small ray tracer.
@@ -15,13 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Web lookup detection: attempts whose output shows web tool calls or download commands get a badge and count in a *Web lookups* column.
 - `benchmyagent app`: a local web app to start runs, watch attempts finish live, compare agents and runs, and save a note on any attempt. It listens on `127.0.0.1` only.
 - A package test that packs the tarball, runs the packed CLI with the built-in oracle agent, and checks that the app files ship.
-
-### Changed
-
-- The agent prompt no longer names the tool or calls the run an evaluation, and asks agents not to search the web. Claude Code runs with its web tools disabled.
-- Agents no longer see the task id in their folder name or git history; the fixed git identity names the tool.
-- *Consistent* is renamed *Same result every run*.
-- The README presents the local app as the main way to use benchmyagent, lists 9 tasks and the current report sections, documents `--effort`, and states the auto-approve, repeat and loopback facts.
 
 ### Fixed
 
@@ -67,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial release.
 
-[Unreleased]: https://github.com/Faultline-lab/benchmyagent/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Faultline-lab/benchmyagent/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Faultline-lab/benchmyagent/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Faultline-lab/benchmyagent/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Faultline-lab/benchmyagent/releases/tag/v0.1.0

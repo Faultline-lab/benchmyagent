@@ -17,10 +17,10 @@ test('run flags without a subcommand select run', () => {
   assert.equal(pickCommand(parseArgs(['--agents', 'oracle', '--yes'])), 'run');
 });
 
-test('--version prints 0.2.0', () => {
+test('--version prints 0.2.1', () => {
   const r = cli(['--version']);
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), '0.2.0');
+  assert.equal(r.stdout.trim(), '0.2.1');
 });
 
 test('package is benchmyagent with a single bin', () => {
