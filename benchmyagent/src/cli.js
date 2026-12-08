@@ -213,8 +213,9 @@ async function cmdApp(opts) {
   const port = intOpt(opts.port, 'port', 0, 65535);
   const dir = path.resolve(opts.dir || 'benchmyagent-results');
   banner();
-  const { url, close } = await require('./app/server').start({ port, dir, open: opts.open });
-  console.log(`  ${c.bold('App')}  ${url}`);
+  // The page needs the token from this link; a bare URL would only show "open the link printed in your terminal".
+  const { openUrl, close } = await require('./app/server').start({ port, dir, open: opts.open });
+  console.log(`  ${c.bold('App')}  ${openUrl}`);
   console.log(c.dim('  Keep this window open. Press Ctrl+C to stop.'));
   console.log('');
   await new Promise((resolve) => {

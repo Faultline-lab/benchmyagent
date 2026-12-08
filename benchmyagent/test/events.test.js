@@ -257,7 +257,7 @@ test('app: passes port, dir and open to start, prints the url, closes on shutdow
   const server = {
     start(opts) {
       startArgs = opts;
-      return { url: 'http://127.0.0.1:4321', close: async () => closed++ };
+      return { url: 'http://127.0.0.1:4321', openUrl: 'http://127.0.0.1:4321/?token=abc', close: async () => closed++ };
     },
   };
   const origResolve = Module._resolveFilename;
@@ -278,7 +278,7 @@ test('app: passes port, dir and open to start, prints the url, closes on shutdow
     pending = main(['app', '--port', '4321', '--dir', dir, '--no-open']);
     await new Promise((resolve) => setImmediate(resolve)); // let cmdApp register its signal listeners
     assert.deepStrictEqual(startArgs, { port: 4321, dir: path.resolve(dir), open: false });
-    assert.ok(logs.some((line) => line.includes('http://127.0.0.1:4321')), 'url was not printed');
+    assert.ok(logs.some((line) => line.includes('http://127.0.0.1:4321/?token=abc')), 'tokenized url was not printed');
     process.emit('SIGINT'); // Windows cannot send SIGINT to a child, so emit it in-process
     assert.strictEqual(await pending, 0);
     assert.strictEqual(closed, 1);
