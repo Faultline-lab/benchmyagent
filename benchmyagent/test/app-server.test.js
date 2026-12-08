@@ -475,7 +475,14 @@ after(async () => {
   if (server) await server.close();
   if (runPids.size) await waitFor(() => [...runPids].every((pid) => !alive(pid)), 'fake run children to exit');
   if (originalPath !== undefined) process.env.PATH = originalPath;
-  if (root) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  if (root) {
+    // A leftover gitignored temp folder must warn, never fail CI.
+    try {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (err) {
+      console.warn(`warning: could not remove temporary folder ${root}: ${err.message}`);
+    }
+  }
 });
 
 test('serves agents, scenarios and the app shell with CSP and no token', async () => {
@@ -530,6 +537,52 @@ test('serves a case-variant index.html safely on case-insensitive disks, or 404s
   } else {
     assert.equal(res.status, 404);
   }
+});
+
+test('destroys a static read stream when the client aborts and close() waits for it', async () => {
+  const streamDir = path.join(root, 'abort-public');
+  const streamRuns = path.join(root, 'abort-runs');
+  fs.mkdirSync(streamDir, { recursive: true });
+  fs.mkdirSync(streamRuns, { recursive: true });
+  const bigFile = path.join(streamDir, 'big.bin');
+  fs.writeFileSync(bigFile, Buffer.alloc(16 * 1024 * 1024, 0x61));
+
+  const created = [];
+  const createReadStream = fs.createReadStream;
+  fs.createReadStream = function (file, ...rest) {
+    const stream = createReadStream.call(this, file, ...rest);
+    if (path.resolve(file) === path.resolve(bigFile)) created.push(stream);
+    return stream;
+  };
+  const aborted = await start({ port: 0, dir: streamRuns, publicDir: streamDir, cliPath, open: false });
+  try {
+    await new Promise((resolve, reject) => {
+      const req = http.get(new URL('/big.bin', aborted.url), (res) => {
+        res.once('data', () => {
+          req.destroy();
+          resolve();
+        });
+        res.on('error', () => {});
+      });
+      req.on('error', () => {});
+      setTimeout(() => {
+        req.destroy();
+        reject(new Error('static file never started streaming'));
+      }, 5000).unref();
+    });
+    await aborted.close();
+  } finally {
+    fs.createReadStream = createReadStream;
+  }
+
+  assert.ok(created.length >= 1, 'the server never opened the static file');
+  for (const stream of created) assert.equal(stream.closed, true, 'a static read stream stayed open after close()');
+
+  // A held file makes the folder undeletable on Windows; prove it is free on every platform.
+  fs.rmSync(streamDir, { recursive: true, force: false, maxRetries: 0 });
+  assert.equal(fs.existsSync(streamDir), false);
+  fs.mkdirSync(streamDir);
+  fs.rmSync(streamDir, { recursive: true, force: true });
 });
 
 test('rejects a foreign Host, missing token, foreign Origin and oversized bodies', async () => {
