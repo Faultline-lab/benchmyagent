@@ -74,7 +74,7 @@ function readBody(req, res, onBody) {
     chunks.push(chunk);
   });
   req.on('end', () => {
-    if (tooLarge) return fail(res, 413, 'Request body is larger than 64 KB');
+    if (tooLarge) return;
     let body;
     try {
       body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
@@ -82,7 +82,12 @@ function readBody(req, res, onBody) {
       return fail(res, 400, 'Invalid JSON');
     }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(res, 400, 'Expected a JSON object');
-    onBody(body);
+    try {
+      onBody(body);
+    } catch {
+      if (!res.headersSent) fail(res, 500, 'Internal server error');
+      else res.destroy();
+    }
   });
   req.on('error', () => {});
 }
@@ -160,14 +165,15 @@ async function start(options = {}) {
 
   const sameOrigin = (origin) => origin === `http://127.0.0.1:${port}` || origin === `http://localhost:${port}`;
 
-  function authorized(req, res) {
+  function authorized(req, res, queryToken = null) {
     const origin = req.headers.origin;
     if (origin !== undefined && !sameOrigin(origin)) {
       fail(res, 403, 'Cross-origin request rejected');
       return false;
     }
-    const given = req.headers['x-benchmyagent-token'];
-    const a = typeof given === 'string' ? Buffer.from(given) : null;
+    const header = req.headers['x-benchmyagent-token'];
+    const given = typeof header === 'string' ? header : typeof queryToken === 'string' ? queryToken : null;
+    const a = given === null ? null : Buffer.from(given);
     const b = Buffer.from(token);
     const ok = !!a && a.length === b.length && crypto.timingSafeEqual(a, b);
     if (!ok) {
@@ -277,23 +283,6 @@ async function start(options = {}) {
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
     };
-    const indexFile = path.join(root, 'index.html');
-    const isIndex =
-      relative === 'index.html' ||
-      real === indexFile ||
-      (process.platform === 'win32' && (relative.toLowerCase() === 'index.html' || real.toLowerCase() === indexFile.toLowerCase()));
-    if (isIndex) {
-      let text;
-      try {
-        text = fs.readFileSync(real, 'utf8');
-      } catch {
-        return fail(res, 404, 'Not found');
-      }
-      text = text.split('__TOKEN__').join(token);
-      headers['Content-Length'] = Buffer.byteLength(text);
-      res.writeHead(200, headers);
-      return res.end(req.method === 'HEAD' ? undefined : text);
-    }
     res.writeHead(200, headers);
     if (req.method === 'HEAD') return res.end();
     fs.createReadStream(real)
@@ -396,10 +385,18 @@ async function start(options = {}) {
   function handle(req, res) {
     if (!hostOk(req.headers.host)) return fail(res, 403, 'Invalid Host header');
     let pathname;
+    let searchParams;
     try {
-      pathname = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname);
+      const parsed = new URL(req.url, 'http://127.0.0.1');
+      pathname = decodeURIComponent(parsed.pathname);
+      searchParams = parsed.searchParams;
     } catch {
       return fail(res, 400, 'Bad request');
+    }
+    if (pathname.startsWith('/api/')) {
+      // EventSource and <img> links cannot set headers, so those two route families also accept ?token=.
+      const queryAllowed = /^\/api\/runs\/[^/]+\/(?:events|files(?:\/|$))/.test(pathname);
+      if (!authorized(req, res, queryAllowed ? searchParams.get('token') : null)) return;
     }
     if (pathname === '/api/agents') {
       if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Method not allowed');
@@ -423,7 +420,6 @@ async function start(options = {}) {
     if (pathname === '/api/runs') {
       if (req.method === 'GET' || req.method === 'HEAD') return sendJson(res, 200, store.list());
       if (req.method !== 'POST') return fail(res, 405, 'Method not allowed');
-      if (!authorized(req, res)) return;
       return readBody(req, res, (body) => {
         if (store.isActive()) return fail(res, 409, 'A run is already active');
         const checked = validateRun(body);
@@ -465,14 +461,12 @@ async function start(options = {}) {
 
     if (tail === 'stop') {
       if (req.method !== 'POST') return fail(res, 405, 'Method not allowed');
-      if (!authorized(req, res)) return;
       store.stop(id);
       return sendJson(res, 200, { ok: true });
     }
 
     if (tail === 'name') {
       if (req.method !== 'POST') return fail(res, 405, 'Method not allowed');
-      if (!authorized(req, res)) return;
       return readBody(req, res, (body) => {
         if (typeof body.name !== 'string' || body.name.length > MAX_NAME) {
           return fail(res, 400, 'name must be a string of at most 120 characters');
@@ -484,7 +478,6 @@ async function start(options = {}) {
 
     if (tail === 'notes') {
       if (req.method !== 'POST') return fail(res, 405, 'Method not allowed');
-      if (!authorized(req, res)) return;
       return readBody(req, res, (body) => {
         const checked = validateNote(body);
         if (checked.error) return fail(res, 400, checked.error);
@@ -516,11 +509,13 @@ async function start(options = {}) {
   });
 
   const url = `http://127.0.0.1:${port}`;
-  if (options.open) openInBrowser(url);
+  const openUrl = `${url}/?token=${encodeURIComponent(token)}`;
+  if (options.open) openInBrowser(openUrl);
 
   return {
     url,
     token,
+    openUrl,
     port,
     close() {
       if (agentTimer) clearInterval(agentTimer);
@@ -541,4 +536,4 @@ async function start(options = {}) {
   };
 }
 
-module.exports = { start };
+module.exports = { start, readBody };

@@ -157,16 +157,20 @@ function postJson(pathname, value, { token = server.token, origin, base } = {}) 
 }
 
 async function getJson(pathname) {
-  const res = await request(pathname);
+  const res = await request(pathname, { headers: { 'X-Benchmyagent-Token': server.token } });
   return { ...res, json: JSON.parse(res.body) };
+}
+
+function withToken(pathname) {
+  return `${pathname}${pathname.includes('?') ? '&' : '?'}token=${encodeURIComponent(server.token)}`;
 }
 
 function collectSse(pathname, { headers = {}, count = 1, timeoutMs = 8000 } = {}) {
   return new Promise((resolve, reject) => {
-    const url = new URL(server.url + pathname);
+    const url = new URL(server.url + withToken(pathname));
     let done = false;
     const req = http.get(
-      { hostname: url.hostname, port: url.port, path: url.pathname, headers, agent: false },
+      { hostname: url.hostname, port: url.port, path: url.pathname + url.search, headers, agent: false },
       (res) => {
         const events = [];
         let buffer = '';
@@ -211,8 +215,8 @@ function collectSse(pathname, { headers = {}, count = 1, timeoutMs = 8000 } = {}
 
 function openSse(pathname) {
   return new Promise((resolve, reject) => {
-    const url = new URL(server.url + pathname);
-    const req = http.get({ hostname: url.hostname, port: url.port, path: url.pathname, headers: {}, agent: false }, (res) => {
+    const url = new URL(server.url + withToken(pathname));
+    const req = http.get({ hostname: url.hostname, port: url.port, path: url.pathname + url.search, headers: {}, agent: false }, (res) => {
       res.on('data', () => {});
       res.on('error', () => {});
       resolve({ req, res });
@@ -272,7 +276,7 @@ before(async () => {
   process.env.PATH = [binDir, systemPath].filter(Boolean).join(path.delimiter);
   fs.writeFileSync(
     path.join(publicDir, 'index.html'),
-    '<!doctype html><html><head><meta name="benchmyagent-token" content="__TOKEN__"></head><body><script src="/app.js"></script></body></html>'
+    '<!doctype html><html><head><meta name="color-scheme" content="light dark"></head><body><script src="/app.js"></script></body></html>'
   );
   fs.writeFileSync(path.join(publicDir, 'app.js'), "console.log('app');\n");
   fs.writeFileSync(path.join(root, 'secret.txt'), 'TOP SECRET');
@@ -443,7 +447,7 @@ after(async () => {
   if (root) fs.rmSync(root, { recursive: true, force: true });
 });
 
-test('serves agents, scenarios and the app shell with CSP and an injected token', async () => {
+test('serves agents, scenarios and the app shell with CSP and no token', async () => {
   const agents = await getJson('/api/agents');
   assert.equal(agents.status, 200);
   assert.ok(Array.isArray(agents.json));
@@ -478,18 +482,20 @@ test('serves agents, scenarios and the app shell with CSP and an injected token'
   assert.match(index.headers['content-security-policy'], /default-src 'self'/);
   assert.match(index.headers['content-security-policy'], /frame-ancestors 'none'/);
   assert.ok(!index.body.includes('__TOKEN__'));
-  assert.ok(index.body.includes(`content="${server.token}"`));
+  assert.ok(!index.body.includes(server.token));
+  assert.ok(!index.body.includes('benchmyagent-token'));
 
   const app = await request('/app.js');
   assert.equal(app.status, 200);
   assert.match(app.headers['content-type'], /javascript/);
 });
 
-test('replaces the token in a case-variant index.html on case-insensitive disks, or 404s', async () => {
+test('serves a case-variant index.html safely on case-insensitive disks, or 404s', async () => {
   const res = await request('/INDEX.HTML');
   if (res.status === 200) {
     assert.ok(!res.body.includes('__TOKEN__'), 'case-variant index served the placeholder');
-    assert.ok(res.body.includes(`content="${server.token}"`));
+    assert.ok(!res.body.includes(server.token), 'case-variant index leaked the token');
+    assert.match(res.body, /<script src="\/app\.js">/);
   } else {
     assert.equal(res.status, 404);
   }
@@ -740,27 +746,27 @@ test('stores notes and run names with the same token and validation rules', asyn
 });
 
 test('serves run files with a sandbox CSP and blocks traversal and symlink escape', async () => {
-  const html = await request('/api/runs/older-run/files/evil.html');
+  const html = await request('/api/runs/older-run/files/evil.html', { headers: { 'X-Benchmyagent-Token': server.token } });
   assert.equal(html.status, 200);
   assert.match(html.headers['content-security-policy'], /sandbox/);
   assert.equal(html.headers['x-content-type-options'], 'nosniff');
   assert.match(html.body, /<script>/);
 
-  const traversal = await request('/api/runs/older-run/files/%2e%2e%2f%2e%2e%2fsecret.txt');
+  const traversal = await request('/api/runs/older-run/files/%2e%2e%2f%2e%2e%2fsecret.txt', { headers: { 'X-Benchmyagent-Token': server.token } });
   assert.equal(traversal.status, 403);
 
   if (symlinkPath) {
-    const link = await request(symlinkPath);
+    const link = await request(symlinkPath, { headers: { 'X-Benchmyagent-Token': server.token } });
     assert.equal(link.status, 403);
   }
 
-  const invalidId = await request('/api/runs/bad..id');
+  const invalidId = await request('/api/runs/bad..id', { headers: { 'X-Benchmyagent-Token': server.token } });
   assert.equal(invalidId.status, 400);
 
-  const missing = await request('/api/runs/nope-123');
+  const missing = await request('/api/runs/nope-123', { headers: { 'X-Benchmyagent-Token': server.token } });
   assert.equal(missing.status, 404);
 
-  const apiMissing = await request('/api/runs/nope-123/events');
+  const apiMissing = await request('/api/runs/nope-123/events', { headers: { 'X-Benchmyagent-Token': server.token } });
   assert.equal(apiMissing.status, 404);
 });
 
@@ -855,8 +861,8 @@ test('caps concurrent event streams at 64', async () => {
   try {
     for (let i = 0; i < 64; i++) opened.push(await openSse('/api/runs/older-run/events'));
     const overflow = await new Promise((resolve, reject) => {
-      const url = new URL(server.url + '/api/runs/older-run/events');
-      const req = http.get({ hostname: url.hostname, port: url.port, path: url.pathname, agent: false }, (res) => {
+      const url = new URL(server.url + withToken('/api/runs/older-run/events'));
+      const req = http.get({ hostname: url.hostname, port: url.port, path: url.pathname + url.search, agent: false }, (res) => {
         res.resume();
         res.on('end', () => resolve(res.statusCode));
       });
@@ -1078,7 +1084,8 @@ test('blocks Windows path tricks in static and run file routes', async () => {
     '/CON',
   ];
   for (const pathname of tricks) {
-    const res = await request(pathname);
+    const headers = pathname.startsWith('/api/') ? { 'X-Benchmyagent-Token': server.token } : {};
+    const res = await request(pathname, { headers });
     assert.ok(res.status === 403 || res.status === 404, `${pathname} returned ${res.status}`);
     assert.ok(!res.body.includes('TOP SECRET'), `${pathname} leaked a file`);
   }
@@ -1136,7 +1143,7 @@ test('close() keeps a run done when its run-end already landed', async () => {
     assert.equal(created.status, 201);
     ({ id } = JSON.parse(created.body));
     await waitFor(async () => {
-      const detail = await request(`/api/runs/${id}`, { base: third.url });
+      const detail = await request(`/api/runs/${id}`, { base: third.url, headers: { 'X-Benchmyagent-Token': third.token } });
       return JSON.parse(detail.body).status === 'done';
     }, 'run-end before close');
   } finally {

@@ -72,6 +72,38 @@ let routeToken = 0;
 let routeQueue = Promise.resolve();
 let confirmCleanup = null;
 
+function initAuthToken() {
+  let params = null;
+  try {
+    params = new URLSearchParams(window.location.search);
+  } catch {
+    params = null;
+  }
+  const fromUrl = (params && params.get('token')) || '';
+  if (fromUrl) {
+    try {
+      sessionStorage.setItem('benchmyagent-token', fromUrl);
+    } catch {
+      /* storage may be blocked; the URL token still works for this load */
+    }
+    try {
+      params.delete('token');
+      const search = params.toString();
+      history.replaceState(null, '', `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`);
+    } catch {
+      /* leave the address bar alone when history is unavailable */
+    }
+  }
+  if (fromUrl) return fromUrl;
+  try {
+    return sessionStorage.getItem('benchmyagent-token') || '';
+  } catch {
+    return '';
+  }
+}
+
+const authToken = initAuthToken();
+
 const TAB_KEYS = ['tests', 'diff', 'log', 'picture', 'details'];
 const TAB_LABELS = { tests: 'Tests', diff: 'Diff', log: 'Log', picture: 'Picture', details: 'Details' };
 
@@ -239,7 +271,7 @@ function tokensNode(tokens, isBuiltin = false) {
 }
 
 function getToken() {
-  return document.querySelector('meta[name="benchmyagent-token"]')?.getAttribute('content') || '';
+  return authToken;
 }
 
 function setConnError(message) {
@@ -258,7 +290,7 @@ function announce(text) {
 async function apiGet(url) {
   let res;
   try {
-    res = await fetch(url, { headers: { Accept: 'application/json' } });
+    res = await fetch(url, { headers: { Accept: 'application/json', 'X-Benchmyagent-Token': getToken() } });
   } catch {
     setConnError('Connection to local server lost. Check that "benchmyagent" is running.');
     throw new Error('Server unreachable');
@@ -301,7 +333,7 @@ async function apiPost(url, body) {
 }
 
 async function apiText(url) {
-  const res = await fetch(url);
+  const res = await fetch(url, { headers: { 'X-Benchmyagent-Token': getToken() } });
   if (!res.ok) throw new Error(`Failed to load file (${res.status})`);
   return res.text();
 }
@@ -312,7 +344,7 @@ function runFileUrl(runId, relPath) {
     .split('/')
     .filter((s) => s && s !== '.' && s !== '..')
     .map((s) => encodeURIComponent(s));
-  return `/api/runs/${encodeURIComponent(runId)}/files/${safeSegs.join('/')}`;
+  return `/api/runs/${encodeURIComponent(runId)}/files/${safeSegs.join('/')}?token=${encodeURIComponent(getToken())}`;
 }
 
 function statusPill(status) {
@@ -368,7 +400,11 @@ function openConfirm(title, message, okLabel, onConfirm, okClass = 'btn btn-dang
   const onOk = async () => {
     cleanup();
     confirmDialog.close();
-    await onConfirm();
+    try {
+      await onConfirm();
+    } catch (err) {
+      setConnError((err && err.message) || 'Action failed');
+    }
   };
   const onCancel = () => {
     cleanup();
@@ -2488,7 +2524,7 @@ async function renderRunDetail(runId, params, token = routeToken) {
 
   // Live SSE & Elapsed timer if running
   if (runModel.status === 'running') {
-    es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
+    es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events?token=${encodeURIComponent(getToken())}`);
     es.onopen = async () => {
       // Reconnect/refresh must re-read status: another tab or a restart may have stopped the run.
       try {
@@ -2992,8 +3028,6 @@ function route() {
   return routeQueue;
 }
 
-connRetryBtn.addEventListener('click', route);
-window.addEventListener('hashchange', route);
 for (const link of document.querySelectorAll('.skip-link')) {
   link.addEventListener('click', (e) => {
     e.preventDefault();
@@ -3002,4 +3036,13 @@ for (const link of document.querySelectorAll('.skip-link')) {
 }
 initDialogTabs();
 initTheme();
-route();
+if (!authToken) {
+  showStateBox(
+    'Open the link printed in your terminal',
+    'This page needs the one-time link that benchmyagent printed when it started. Copy it from the terminal and open it in this browser.'
+  );
+} else {
+  connRetryBtn.addEventListener('click', route);
+  window.addEventListener('hashchange', route);
+  route();
+}
