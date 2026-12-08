@@ -241,6 +241,19 @@ async function waitFor(fn, label, timeoutMs = process.platform === 'win32' ? 300
   throw new Error(`Timed out waiting for ${label}${last && last.message ? `: ${last.message}` : ''}`);
 }
 
+// A done run can still have a live child for a moment on Windows, and
+// POST /api/runs answers 409 "A run is still stopping" until it exits.
+async function startRun(server, body) {
+  const res = await waitFor(async () => {
+    const attempt = await postJson('/api/runs', body, { token: server.token, base: server.url });
+    return attempt.status === 409 ? null : attempt;
+  }, 'POST /api/runs');
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`POST /api/runs -> HTTP ${res.status}: ${res.body.slice(0, 300)}`);
+  }
+  return JSON.parse(res.body);
+}
+
 function alive(pid) {
   try {
     process.kill(pid, 0);
@@ -608,9 +621,7 @@ test('validates agents, scenarios, repeat, models and efforts', async () => {
 
 test('starts a run, lists it, and replays then follows its SSE stream', async () => {
   writeControl({ startDelayMs: 200, endDelayMs: 200 });
-  const created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
-  assert.equal(created.status, 201);
-  const { id } = JSON.parse(created.body);
+  const { id } = await startRun(server, { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
   assert.match(id, /^[A-Za-z0-9_.-]+$/);
   assert.ok(!id.includes('..'));
 
@@ -653,9 +664,7 @@ test('starts a run, lists it, and replays then follows its SSE stream', async ()
 
 test('returns 409 while a run is active and stop kills the whole child tree', async () => {
   writeControl({ mode: 'tree' });
-  const created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
-  assert.equal(created.status, 201);
-  const { id } = JSON.parse(created.body);
+  const { id } = await startRun(server, { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
 
   const pidsFile = path.join(dataDir, id, 'pids.json');
   await waitFor(() => fs.existsSync(pidsFile), 'fake child pids');
@@ -794,9 +803,7 @@ test('rejects an agent that is known but not installed', async () => {
 
 test('starts cost at null and counts agent/environment errors', async () => {
   writeControl({ startDelayMs: 50, endDelayMs: 50, noCost: true, category: 'agent_error' });
-  const created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
-  assert.equal(created.status, 201);
-  const { id } = JSON.parse(created.body);
+  const { id } = await startRun(server, { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
 
   const stored = JSON.parse(fs.readFileSync(path.join(dataDir, id, 'run.json'), 'utf8'));
   assert.equal(stored.serverPid, process.pid);
@@ -815,16 +822,14 @@ test('starts cost at null and counts agent/environment errors', async () => {
 
 test('takes agent model and effort from attempt-end events, null when attempts differ', async () => {
   writeControl({ startDelayMs: 0, endDelayMs: 0, models: ['model-a'], efforts: ['high'] });
-  let created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
-  let { id } = JSON.parse(created.body);
+  let { id } = await startRun(server, { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
   await waitForDone(id, 'same-model run');
   let row = (await getJson('/api/runs')).json.find((r) => r.id === id);
   assert.equal(row.agents[0].model, 'model-a');
   assert.equal(row.agents[0].effort, 'high');
 
   writeControl({ startDelayMs: 0, endDelayMs: 0, attemptGapMs: 20, models: ['model-a', 'model-b'], efforts: ['high', 'low'] });
-  created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 2 });
-  ({ id } = JSON.parse(created.body));
+  ({ id } = await startRun(server, { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 2 }));
   await waitForDone(id, 'mixed-model run');
   row = (await getJson('/api/runs')).json.find((r) => r.id === id);
   assert.equal(row.agents[0].model, null);
@@ -841,15 +846,7 @@ test('takes agent model and effort from attempt-end events, null when attempts d
 
 test('tails events incrementally, keeping a torn UTF-8 line until it is complete', async () => {
   writeControl({ mode: 'torn', tornDelayMs: 600 });
-  // The previous test's done run can still be tearing down on Windows, and
-  // POST /api/runs answers 409 "A run is still stopping" until it exits.
-  let created;
-  await waitFor(async () => {
-    created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
-    if (created.status === 201) return true;
-    throw new Error(`POST /api/runs -> HTTP ${created.status}: ${created.body.slice(0, 300)}`);
-  }, 'torn run to start');
-  const { id } = JSON.parse(created.body);
+  const { id } = await startRun(server, { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
   await waitFor(async () => {
     const detail = await getJson(`/api/runs/${id}`);
     const events = detail.json && Array.isArray(detail.json.events) ? detail.json.events : null;
@@ -985,8 +982,7 @@ test('only marks a running run stopped at startup when its server process is gon
 
 test('a late run-end does not turn a stopping run back into done', async () => {
   writeControl({ mode: 'stay' });
-  const created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
-  const { id } = JSON.parse(created.body);
+  const { id } = await startRun(server, { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
   await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.status === 'running', 'run to start');
 
   const stopped = await postJson(`/api/runs/${id}/stop`, {});
@@ -1007,8 +1003,7 @@ test(
   { skip: process.platform === 'win32' ? 'Windows has no POSIX signal groups; taskkill /T /F covers the tree' : false },
   async () => {
     writeControl({ mode: 'graceful' });
-    const created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
-    const { id } = JSON.parse(created.body);
+    const { id } = await startRun(server, { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
     const pidsFile = path.join(dataDir, id, 'pids.json');
     await waitFor(() => fs.existsSync(pidsFile), 'graceful child pids');
     const pids = JSON.parse(fs.readFileSync(pidsFile, 'utf8'));
@@ -1145,13 +1140,7 @@ test('close() stops the active run and persists it as stopped', async () => {
   fs.mkdirSync(closeDir, { recursive: true });
   fs.writeFileSync(path.join(closeDir, '.fake.json'), JSON.stringify({ mode: 'tree' }));
   const second = await start({ port: 0, dir: closeDir, publicDir, cliPath, open: false });
-  const created = await postJson(
-    '/api/runs',
-    { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 },
-    { token: second.token, base: second.url }
-  );
-  assert.equal(created.status, 201);
-  const { id } = JSON.parse(created.body);
+  const { id } = await startRun(second, { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
   const pidsFile = path.join(closeDir, id, 'pids.json');
   await waitFor(() => fs.existsSync(pidsFile), 'close-test child pids');
   const pids = JSON.parse(fs.readFileSync(pidsFile, 'utf8'));
@@ -1171,13 +1160,7 @@ test('close() keeps a run done when its run-end already landed', async () => {
   const third = await start({ port: 0, dir: closeDir, publicDir, cliPath, open: false });
   let id;
   try {
-    const created = await postJson(
-      '/api/runs',
-      { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 },
-      { token: third.token, base: third.url }
-    );
-    assert.equal(created.status, 201);
-    ({ id } = JSON.parse(created.body));
+    ({ id } = await startRun(third, { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 }));
     await waitFor(async () => {
       const detail = await request(`/api/runs/${id}`, { base: third.url, headers: { 'X-Benchmyagent-Token': third.token } });
       return JSON.parse(detail.body).status === 'done';
