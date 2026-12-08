@@ -841,9 +841,24 @@ test('takes agent model and effort from attempt-end events, null when attempts d
 
 test('tails events incrementally, keeping a torn UTF-8 line until it is complete', async () => {
   writeControl({ mode: 'torn', tornDelayMs: 600 });
-  const created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
+  // The previous test's done run can still be tearing down on Windows, and
+  // POST /api/runs answers 409 "A run is still stopping" until it exits.
+  let created;
+  await waitFor(async () => {
+    created = await postJson('/api/runs', { agents: ['claude'], scenarios: [SCENARIO.id], repeat: 1 });
+    if (created.status === 201) return true;
+    throw new Error(`POST /api/runs -> HTTP ${created.status}: ${created.body.slice(0, 300)}`);
+  }, 'torn run to start');
   const { id } = JSON.parse(created.body);
-  await waitFor(async () => (await getJson(`/api/runs/${id}`)).json.events.some((e) => e.type === 'run-start'), 'run-start event');
+  await waitFor(async () => {
+    const detail = await getJson(`/api/runs/${id}`);
+    const events = detail.json && Array.isArray(detail.json.events) ? detail.json.events : null;
+    if (detail.status !== 200 || !events) {
+      throw new Error(`GET /api/runs/${id} -> HTTP ${detail.status}: ${detail.body.slice(0, 300)}`);
+    }
+    if (events.some((e) => e.type === 'run-start')) return true;
+    throw new Error(`GET /api/runs/${id} -> HTTP 200 without run-start; event types: ${events.map((e) => e.type).join(',') || 'none'}`);
+  }, 'run-start event');
 
   await delay(200);
   let detail = await getJson(`/api/runs/${id}`);
