@@ -93,12 +93,22 @@ function resolveLaunch(exePath, args) {
     }
   }
   // Last resort: go through cmd.exe with quoted args.
-  const quoted = args.map((a) => (/[\s"&|<>^%]/.test(a) ? `"${a.replace(/"/g, '""')}"` : a));
-  return { command: [`"${exePath}"`, ...quoted].join(' '), args: [], shell: true };
+  // cmd.exe expands %VAR% even inside quotes; ^% keeps the percent literal, so the
+  // quotes are caret-escaped too (^"..."^") to make the carets survive.
+  for (const a of args) {
+    if (/[\r\n]/.test(a)) throw new Error('refusing to pass a multi-line argument through cmd.exe');
+  }
+  const quote = (a) => {
+    const escaped = a.replace(/%/g, '^%');
+    return /[\s"&|<>^%]/.test(a) ? `^"${escaped.replace(/"/g, '""')}^"` : escaped;
+  };
+  return { command: [`"${exePath}"`, ...args.map(quote)].join(' '), args: [], shell: true };
 }
 
 function killTree(child, sync = false) {
-  if (!child || child.exitCode !== null) return;
+  // A spawn failure has no pid, and a signalled child is already gone; taskkill
+  // would run with "undefined" or a recycled pid.
+  if (!child || !child.pid || child.signalCode != null) return;
   const fallback = () => {
     try {
       child.kill('SIGKILL');
@@ -130,6 +140,31 @@ function killTree(child, sync = false) {
 
 // Children started by run() that have not exited yet, so Ctrl+C can kill them.
 const live = new Set();
+
+// The app passes a pid file to the run child. It lets store.stop()/close() kill
+// agents even when the CLI is SIGKILLed before it can clean up. Agents are in
+// their own POSIX process groups, so the CLI's group signal misses them.
+const pidFile = process.env.BENCHMYAGENT_PID_FILE;
+let termHandler = false;
+function trackPids() {
+  if (!pidFile) return;
+  try {
+    const tmp = `${pidFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, [...live].map((child) => child.pid).filter(Boolean).join('\n'));
+    fs.renameSync(tmp, pidFile);
+  } catch {
+    /* the run folder may already be gone */
+  }
+  if (!termHandler) {
+    termHandler = true;
+    process.once('SIGTERM', () => {
+      killAll();
+      // The runner installs its own SIGTERM cleanup (work dir, exit 130); let it finish.
+      if (process.listenerCount('SIGTERM') === 0) process.exit(143);
+    });
+  }
+}
+
 function killAll() {
   for (const child of live) killTree(child, true);
 }
@@ -158,14 +193,17 @@ function run(command, args, opts = {}) {
       return;
     }
     live.add(child);
+    trackPids();
     const log = logFile ? fs.createWriteStream(logFile, { flags: 'a' }) : null;
+    let logFailed = false;
+    if (log) log.on('error', () => { logFailed = true; });
     let stdout = '';
     let stderr = '';
     let timedOut = false;
     let partial = '';
     const take = (which) => (buf) => {
       const s = buf.toString('utf8');
-      if (log) log.write(s);
+      if (log && !logFailed) log.write(s);
       if (which === 'out' && stdout.length < maxBuffer) stdout += s;
       if (which === 'err' && stderr.length < maxBuffer) stderr += s;
       if (onLine) {
@@ -189,10 +227,15 @@ function run(command, args, opts = {}) {
       if (done) return;
       done = true;
       live.delete(child);
+      trackPids();
       if (timer) clearTimeout(timer);
       const result = { code, stdout, stderr, timedOut, durationMs: Date.now() - started, error };
-      if (log) log.end(() => resolve(result));
-      else resolve(result);
+      if (!log || logFailed) resolve(result);
+      else {
+        // A write error can leave end()'s callback uncalled; resolve on either.
+        log.once('error', () => resolve(result));
+        log.end(() => resolve(result));
+      }
     };
     child.on('error', (error) => finish(-1, error));
     child.on('close', (code) => finish(code === null ? -1 : code));
@@ -203,6 +246,8 @@ function run(command, args, opts = {}) {
         if (done) return;
         child.stdout.destroy();
         child.stderr.destroy();
+        // Grandchildren can hold the pipes (and on Windows, the workspace directory locks).
+        killTree(child);
         finish(code === null ? -1 : code);
       }, 3000).unref();
     });

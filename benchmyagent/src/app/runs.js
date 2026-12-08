@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { killTree, timestampId } = require('../util');
 const { AGENTS, BUILTIN } = require('../agents');
 
@@ -175,6 +175,52 @@ function processAlive(pid) {
   }
 }
 
+// Kill one pid and its tree. Agents run in their own POSIX process groups, so the
+// negative pid reaches them when their parent CLI is already gone.
+function killPid(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+// util.run() rewrites this file with the live agent pids of the run child, so a
+// SIGKILLed CLI still leaves a record of what to clean up.
+function killRecordedAgents(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return;
+  }
+  for (const line of text.split('\n')) killPid(Number(line.trim()));
+}
+
+function waitExit(child, ms) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      child.off('exit', onExit);
+      resolve(false);
+    }, ms);
+    child.once('exit', onExit);
+  });
+}
+
 function rowFromEvents(id, file) {
   let text;
   try {
@@ -314,8 +360,10 @@ function applyEvent(run, event) {
       run.finishedAt = nowIso();
     }
   } else if (event.type === 'run-error') {
-    run.status = 'failed';
-    run.finishedAt = nowIso();
+    if (run.status === 'running') {
+      run.status = 'failed';
+      run.finishedAt = nowIso();
+    }
     run.error = String(event.message || 'run failed').slice(0, 500);
   }
 }
@@ -391,8 +439,10 @@ function createStore({ dir, cliPath }) {
   }
 
   // POSIX agents run in their own process group; SIGTERM lets the CLI clean up
-  // its children, then the group is hard-killed if it is still there.
-  function stopTree(child) {
+  // its children, then the group and any recorded agents are hard-killed if it
+  // is still there.
+  function stopTree(state) {
+    const child = state.child;
     if (!child || child.exitCode !== null) return;
     if (process.platform === 'win32') {
       killTree(child, true);
@@ -407,7 +457,10 @@ function createStore({ dir, cliPath }) {
         /* already gone */
       }
     }
-    const timer = setTimeout(() => killTree(child), STOP_GRACE_MS);
+    const timer = setTimeout(() => {
+      killTree(child);
+      killRecordedAgents(state.pidsFile);
+    }, STOP_GRACE_MS);
     if (timer.unref) timer.unref();
     child.once('close', () => clearTimeout(timer));
   }
@@ -435,14 +488,20 @@ function createStore({ dir, cliPath }) {
   function start(config) {
     syncActive();
     if (active) {
-      // A finished/stopped child can still be in its last milliseconds; detach it rather than refuse a new run.
+      // A stopped run can be replaced once its child has actually exited; a child
+      // still tearing down must finish first.
       if (active.run.status === 'running') {
         const err = new Error('A run is already active');
         err.code = 'ACTIVE';
         throw err;
       }
+      const child = active.child;
+      if (child && child.exitCode === null && child.signalCode === null) {
+        const err = new Error('A run is still stopping');
+        err.code = 'ACTIVE';
+        throw err;
+      }
       clearInterval(active.timer);
-      active.settled = true;
       if (active.log) active.log.end();
       active = null;
     }
@@ -499,7 +558,7 @@ function createStore({ dir, cliPath }) {
     for (const [agent, level] of Object.entries(efforts)) args.push('--effort', `${agent}=${level}`);
     if (config.timeoutSec) args.push('--timeout', String(config.timeoutSec));
 
-    const state = { id, run, eventsFile, offset: 0, timer: null, stopping: false, settled: false, log: null };
+    const state = { id, run, eventsFile, offset: 0, timer: null, stopping: false, settled: false, log: null, pidsFile: path.join(runDir, 'agents.pids') };
     const log = fs.createWriteStream(path.join(runDir, 'app.log'), { flags: 'a' });
     state.log = log;
     log.on('error', () => {});
@@ -510,6 +569,8 @@ function createStore({ dir, cliPath }) {
         detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
+        // Lets the run child record its agent pids and kill them on SIGTERM.
+        env: { ...process.env, BENCHMYAGENT_PID_FILE: state.pidsFile },
       });
     } catch (err) {
       run.status = 'failed';
@@ -549,30 +610,46 @@ function createStore({ dir, cliPath }) {
         run.finishedAt = run.finishedAt || nowIso();
         persist(id);
       }
-      stopTree(active.child);
-    } else if (run.status === 'running') {
-      run.status = 'stopped';
-      run.finishedAt = run.finishedAt || nowIso();
-      persist(id);
+      stopTree(active);
+    } else {
+      if (run.status === 'running') {
+        run.status = 'stopped';
+        run.finishedAt = run.finishedAt || nowIso();
+        persist(id);
+      }
+      // The CLI is already gone; detached agents it recorded may still be running.
+      killRecordedAgents(path.join(runDirOf(id), 'agents.pids'));
     }
     return true;
   }
 
-  function close() {
+  async function close() {
     if (!active || active.settled) return;
     const state = active;
     state.stopping = true;
     clearInterval(state.timer);
     tail(state);
-    stopTree(state.child);
+    // Flip the row before the first await so callers that do not await close()
+    // still see a stopped run.
     if (state.run.status === 'running') {
       state.run.status = 'stopped';
       state.run.finishedAt = state.run.finishedAt || nowIso();
     }
     persist(state.id);
-    if (state.log) state.log.end();
-    state.settled = true;
-    active = null;
+    stopTree(state);
+    // Wait for the CLI to exit, then SIGKILL whatever is left. Never return while
+    // the old child still owns the run folder.
+    if (!(await waitExit(state.child, 5000))) {
+      killTree(state.child, true);
+      await waitExit(state.child, 1000);
+    }
+    killRecordedAgents(state.pidsFile);
+    try {
+      fs.rmSync(state.pidsFile, { force: true });
+    } catch {
+      /* best effort */
+    }
+    settle(state, state.child && state.child.exitCode !== null ? state.child.exitCode : -1);
   }
 
   function list() {
