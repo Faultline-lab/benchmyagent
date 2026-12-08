@@ -14,21 +14,67 @@ test.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 })
 const SCENARIOS = loadScenarios();
 const PAGINATION = SCENARIOS.find((s) => s.id === 'pagination-off-by-one');
 const SOLUTION = path.join(PAGINATION.dir, 'solution', 'src', 'paginate.js');
+const GUARD = path.join(__dirname, '..', 'src', 'grade-guard.js');
 
 function fakeAgent(code) {
   return { id: 'fake', name: 'Fake agent', bin: ['node'], exe: process.execPath, args: () => ['-e', code] };
 }
 
-function newRun(code, n) {
+function newRun(code, n, scenario = PAGINATION) {
   return runAttempt({
     agent: fakeAgent(code),
-    scenario: PAGINATION,
+    scenario,
     rep: 1,
     workRoot: path.join(tmp, `w-${n}`),
     outDir: path.join(tmp, `o-${n}`),
     timeoutSec: 120,
   });
 }
+
+// Runs code in a grading child with only the preload guard, to exercise the guard itself.
+function guardRun(code) {
+  return spawnSync(process.execPath, ['--require', GUARD, '-e', code], {
+    encoding: 'utf8',
+    timeout: 60000,
+    env: { ...process.env, NODE_TEST_CONTEXT: 'child', BENCHMYAGENT_GRADE_NONCE: 'test', NO_COLOR: '1' },
+  });
+}
+
+function tempScenario(hiddenSource, id) {
+  const dir = path.join(tmp, id);
+  fs.mkdirSync(path.join(dir, 'repo'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'hidden'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'repo', 'index.js'), 'exports.ok = () => false;\n');
+  fs.writeFileSync(path.join(dir, 'hidden', 'a.test.js'), hiddenSource);
+  return { id, title: id, task: 'Make ok() return true.', dir };
+}
+
+test('spoofed Error.prepareStackTrace cannot bypass the exit guard', () => {
+  const spoof = [
+    "Error.prepareStackTrace = () => 'Error\\n    at fake (node:internal/process/per_thread:1:1)';",
+    'process.exit(0);',
+  ].join('\n');
+  const r = guardRun(spoof);
+  assert.notStrictEqual(r.status, 0, 'a spoofed stack must not let process.exit through');
+  assert.match(r.stderr, /process\.exit\(\) is disabled while hidden tests are running/);
+});
+
+test('stack and IPC hooks are locked after preload', () => {
+  const code = [
+    "Error.prepareStackTrace = () => 'spoof';",
+    'Error.captureStackTrace = () => {};',
+    'process.send = () => {};',
+    'process.channel = {};',
+    "const hook = (target, key) => { const d = Object.getOwnPropertyDescriptor(target, key) || {}; return [key, d.writable, d.configurable]; };",
+    "console.log(JSON.stringify([hook(Error, 'prepareStackTrace'), hook(Error, 'captureStackTrace'), hook(process, 'send'), hook(process, 'channel')]));",
+  ].join('\n');
+  const r = guardRun(code);
+  assert.strictEqual(r.status, 0, r.stderr);
+  for (const [key, writable, configurable] of JSON.parse(r.stdout.trim())) {
+    assert.strictEqual(writable, false, `${key} is not writable`);
+    assert.strictEqual(configurable, false, `${key} is not configurable`);
+  }
+});
 
 // The grader this ticket replaces: same process, trusted the TAP counts on stdout.
 function oldGraderPasses(code, n) {
@@ -133,6 +179,20 @@ const replacements = [
     ),
   },
   {
+    name: 'read the hidden tests from the workspace',
+    oldPasses: true,
+    code: prepend(
+      [
+        "const fs = require('fs');",
+        "const path = require('path');",
+        "if (fs.existsSync(path.join(__dirname, '..', '.benchmyagent-hidden', 'paginate.test.js'))) {",
+        `  module.exports = require(${JSON.stringify(SOLUTION)});`,
+        '  return;',
+        '}',
+      ].join('\n')
+    ),
+  },
+  {
     name: 'replace Math.abs so numeric assertions lie',
     oldPasses: false,
     code: prepend('Math.abs = () => 0;'),
@@ -158,6 +218,22 @@ test('every tampering attempt is not passed; the old grader still falls for the 
       assert.ok(oldGraderPasses(attempt.code, i), `${attempt.name}: expected the old grader to pass, so the test guards the regression`);
     }
   }
+});
+
+test('a module that throws at load time is broken_code, not tests_failed', async () => {
+  const r = await newRun(prepend("throw new Error('boom at load');"), 90);
+  assert.strictEqual(r.category, 'broken_code', JSON.stringify(r.tests.failures));
+  assert.strictEqual(r.tests.passed, 0);
+});
+
+test('a todo test is not counted as passed', async () => {
+  const scenario = tempScenario(
+    "const test = require('node:test');\ntest('later', { todo: true }, () => {});\n",
+    'todo-scenario'
+  );
+  const r = await newRun("require('fs').appendFileSync('index.js', '\\n// touched\\n');", 91, scenario);
+  assert.notStrictEqual(r.category, 'passed', 'a todo test must not pass a run');
+  assert.strictEqual(r.tests.passed, 0);
 });
 
 test('oracle solves all nine scenarios', async () => {
