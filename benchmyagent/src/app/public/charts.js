@@ -1,5 +1,5 @@
 // ECharts renders every chart. Vendor bundle: vendor/echarts/echarts.min.js (Apache-2.0).
-import { agentColor, fmtCost, fmtDuration, fmtPct } from './lib.js';
+import { agentColor, chartEmptyText, fmtCost, fmtDuration, fmtPct } from './lib.js';
 
 const THEMES = {
   light: { text: '#0F172A', muted: '#475569', line: '#E2E8F0', grid: '#E2E8F0', surface: '#FFFFFF' },
@@ -55,6 +55,13 @@ function bindResize() {
 function pruneCharts() {
   for (const entry of instances) {
     if (entry.host.isConnected === false) {
+      if (entry.observer) {
+        try {
+          entry.observer.disconnect();
+        } catch {
+          /* already gone */
+        }
+      }
       try {
         entry.chart.dispose();
       } catch {
@@ -74,14 +81,26 @@ function mount(host, buildOption) {
     pruneCharts();
     const chart = ec.init(host, null, { renderer: 'canvas' });
     chart.setOption(buildOption());
-    instances.add({ host, chart, buildOption });
+    const entry = { host, chart, buildOption, observer: null };
+    // The grid reflows without a window resize (theme, sidebars, a narrower card).
+    if (typeof ResizeObserver === 'function') {
+      entry.observer = new ResizeObserver(() => {
+        try {
+          chart.resize();
+        } catch {
+          /* a disposed chart must not break the observer */
+        }
+      });
+      entry.observer.observe(host);
+    }
+    instances.add(entry);
     bindResize();
   };
   if (typeof setTimeout === 'function') setTimeout(start, 0);
   else start();
 }
 
-function chartCard(title, subtitle, ariaLabel, rows, buildOption) {
+function chartCard(title, subtitle, ariaLabel, rows, buildOption, emptyText = 'No completed attempts yet.') {
   const wrap = document.createElement('section');
   wrap.className = 'chart-card';
 
@@ -112,7 +131,7 @@ function chartCard(title, subtitle, ariaLabel, rows, buildOption) {
   if (!rows.length) {
     const empty = document.createElement('p');
     empty.className = 'muted chart-empty';
-    empty.textContent = 'No completed attempts yet.';
+    empty.textContent = emptyText;
     host.append(empty);
   }
 
@@ -182,7 +201,8 @@ function barChart(columns, cfg) {
   }));
   const aria = `${cfg.title} (${cfg.direction}). ${rows.map((r) => `${r.label}: ${r.value}`).join('; ')}`;
   return chartCard(cfg.title, cfg.direction, aria, rows, () =>
-    barOption(barRows(columns, cfg.value, cfg.dir), cfg.format, cfg.axis, cfg.direction, cfg.max, cfg.interval)
+    barOption(barRows(columns, cfg.value, cfg.dir), cfg.format, cfg.axis, cfg.direction, cfg.max, cfg.interval),
+    cfg.emptyText
   );
 }
 
@@ -253,7 +273,7 @@ function scatterChart(columns, cfg) {
     value: `${fmtPct(d.rate)} at ${cfg.format(d.x)}`,
   }));
   const aria = `${cfg.title} (higher is better). ${rows.map((r) => `${r.label}: ${r.value}`).join('; ')}`;
-  const card = chartCard(cfg.title, cfg.subtitle, aria, rows, () => scatterOption(points, cfg.axisLabel, cfg.format));
+  const card = chartCard(cfg.title, cfg.subtitle, aria, rows, () => scatterOption(points, cfg.axisLabel, cfg.format), cfg.emptyText);
   card.className = 'chart-card scatter-chart';
   return card;
 }
@@ -274,13 +294,15 @@ export function renderSolveRateChart(columns) {
 
 /** Average cost per completed task, cheapest first. */
 export function renderCostChart(columns) {
-  return barChart(columns || [], {
+  const cols = columns || [];
+  return barChart(cols, {
     title: 'Avg Cost per Task',
     direction: 'Lower is better',
     value: avgCost,
     format: (v) => fmtCost(v),
     axis: (v) => `$${Number(v).toFixed(2)}`,
     dir: 'asc',
+    emptyText: chartEmptyText(cols, 'Cost not reported by these agents.'),
   });
 }
 
@@ -290,19 +312,22 @@ export function renderTimeChart(columns) {
     title: 'Avg Time per Task',
     direction: 'Lower is better',
     value: avgTime,
+    // One formatter for axis, bar labels and tooltips: ms under a second, then s, then min.
     format: (v) => fmtDuration(v),
-    axis: (v) => (v >= 60000 ? `${Math.round(v / 60000)}m` : `${Math.round(v / 1000)}s`),
+    axis: (v) => fmtDuration(v),
     dir: 'asc',
   });
 }
 
 export function renderSolveVsCostChart(columns) {
-  return scatterChart(columns || [], {
+  const cols = columns || [];
+  return scatterChart(cols, {
     title: 'Solve Rate vs Cost',
     subtitle: 'Higher and further left is better',
     value: avgCost,
     format: (v) => fmtCost(v),
     axisLabel: 'Avg cost per task ($)',
+    emptyText: chartEmptyText(cols, 'Cost not reported by these agents.'),
   });
 }
 

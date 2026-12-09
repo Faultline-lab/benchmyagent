@@ -81,6 +81,12 @@ export function fmtPct(rate) {
   return `${Math.round(rate * 100)}%`;
 }
 
+/** Empty-chart copy: "nothing finished" and "finished but this value was not reported" are different states. */
+export function chartEmptyText(columns, missingText) {
+  const finished = (columns || []).some((c) => c && ((c.completedCount || 0) > 0 || (c.total || 0) > 0));
+  return finished ? missingText : 'No completed attempts yet.';
+}
+
 export function fmtDate(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -235,6 +241,18 @@ export function previewUrl(previewOrigin, runId, sitePath) {
 export function validRating(value) {
   const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
   return Number.isInteger(n) && n >= 1 && n <= 5 ? n : null;
+}
+
+/** Notes API payload: agent id, scenario id, integer rep, 1-5 rating (null clears), comment always a string. */
+export function notePayload(agent, scenario, rep, rating, comment = '') {
+  const n = Number(rep);
+  return {
+    agent: String(agent),
+    scenario: String(scenario),
+    rep: Number.isInteger(n) && n >= 1 ? n : 1,
+    rating: validRating(rating),
+    comment: typeof comment === 'string' ? comment : '',
+  };
 }
 
 // ---------- SSE Event Reducer & Run Hydration ----------

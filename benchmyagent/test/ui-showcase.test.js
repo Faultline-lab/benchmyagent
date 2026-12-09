@@ -8,6 +8,7 @@ const vm = require('node:vm');
 const { pathToFileURL } = require('node:url');
 
 const LIB_PATH = path.join(__dirname, '..', 'src', 'app', 'public', 'lib.js');
+const CSS_PATH = path.join(__dirname, '..', 'src', 'app', 'public', 'app.css');
 
 async function loadLib() {
   try {
@@ -104,3 +105,64 @@ test('parseHash routes showcase pages and keeps the run id', async () => {
   assert.equal(perRun.runId, 'run-1');
   assert.equal(lib.parseHash('#/runs/run-1').route, 'run');
 });
+
+test('fmtDuration picks ms, s or min so short chart ticks never collapse to 0s', async () => {
+  const lib = await loadLib();
+  assert.equal(lib.fmtDuration(0), '0ms');
+  assert.equal(lib.fmtDuration(250), '250ms');
+  assert.equal(lib.fmtDuration(999), '999ms');
+  assert.equal(lib.fmtDuration(1000), '1.0s');
+  assert.equal(lib.fmtDuration(6000), '6.0s');
+  assert.equal(lib.fmtDuration(60000), '1m 00s');
+  assert.equal(lib.fmtDuration(90500), '1m 30s');
+  assert.equal(lib.fmtDuration(null), '—');
+  assert.equal(lib.fmtDuration(-1), '—');
+});
+
+test('chartEmptyText tells "nothing finished" apart from "value not reported"', async () => {
+  const lib = await loadLib();
+  assert.equal(lib.chartEmptyText([], 'Cost not reported by these agents.'), 'No completed attempts yet.');
+  assert.equal(lib.chartEmptyText(null, 'Cost not reported by these agents.'), 'No completed attempts yet.');
+  assert.equal(lib.chartEmptyText([{ completedCount: 0, total: 0 }], 'Cost not reported by these agents.'), 'No completed attempts yet.');
+  assert.equal(lib.chartEmptyText([{ completedCount: 2, total: 2 }], 'Cost not reported by these agents.'), 'Cost not reported by these agents.');
+});
+
+test('notePayload sends exactly the notes API shape', async () => {
+  const lib = await loadLib();
+  assert.deepEqual(lib.notePayload('claude', 'fun-hexagon', 1, 4), {
+    agent: 'claude',
+    scenario: 'fun-hexagon',
+    rep: 1,
+    rating: 4,
+    comment: '',
+  });
+  // Legacy attempts may omit rep; the API rejects an undefined or zero rep.
+  assert.equal(lib.notePayload('claude', 'fun-hexagon', undefined, 4).rep, 1);
+  assert.equal(lib.notePayload('claude', 'fun-hexagon', '2', 4).rep, 2);
+  assert.equal(lib.notePayload('claude', 'fun-hexagon', 0, 4).rep, 1);
+  // Clearing is null, which the API accepts; only whole stars 1-5 count.
+  assert.equal(lib.notePayload('claude', 'fun-hexagon', 1, null).rating, null);
+  assert.equal(lib.notePayload('claude', 'fun-hexagon', 1, '5').rating, 5);
+  assert.equal(lib.notePayload('claude', 'fun-hexagon', 1, 6).rating, null);
+  assert.equal(lib.notePayload('claude', 'fun-hexagon', 1, 4, null).comment, '');
+  assert.deepEqual(Object.keys(lib.notePayload('claude', 'fun-hexagon', 1, 4)).sort(), [
+    'agent',
+    'comment',
+    'rating',
+    'rep',
+    'scenario',
+  ]);
+});
+
+test('CSS: page scrolls only inside tables, charts shrink, and the sticky bar has a scroll offset', () => {
+  const css = fs.readFileSync(CSS_PATH, 'utf8');
+  // Absolute .sr-only text inside an unpositioned scroll wrapper widened the page to 421px at 390px.
+  assert.match(css, /\.table-scroll\s*\{[^}]*position:\s*relative/);
+  assert.match(css, /\.matrix-wrap\s*\{[^}]*position:\s*relative/);
+  assert.match(css, /\.charts-strip\s*>\s*\*[\s\S]*?min-width:\s*0/);
+  // Sticky top bar: the real (possibly wrapped) height is measured into --topbar-h.
+  assert.match(css, /scroll-padding-top:\s*var\(--topbar-h\)/);
+  assert.match(css, /scroll-margin-top:\s*var\(--topbar-h\)/);
+  assert.match(css, /\.showcase-grid\s*\{[^}]*minmax\(min\(100%,\s*420px\)/);
+});
+
