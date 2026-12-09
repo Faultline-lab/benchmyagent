@@ -4,8 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f9f9f9">
+  <meta name="theme-color" content="#F8F9FA">
+  <meta name="description" content="Find the best AI coding agent for your codebase with local benchmark runs.">
   <title>benchmyagent</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
@@ -14,9 +16,9 @@
     <div class="topbar-left">
       <a class="brand" href="#/runs" translate="no">benchmyagent</a>
       <nav class="topnav" aria-label="Primary">
-        <a href="#/runs" data-nav="runs">Runs</a>
-        <a href="#/new" data-nav="new">New Run</a>
+        <a href="#/runs" data-nav="runs">Overview</a>
         <a href="#/leaderboard" data-nav="leaderboard">Leaderboard</a>
+        <a href="#/showcase" data-nav="showcase">Showcase</a>
         <a href="#/compare" data-nav="compare">Compare</a>
       </nav>
     </div>
@@ -31,6 +33,7 @@
         <option value="light">Theme: Light</option>
         <option value="dark">Theme: Dark</option>
       </select>
+      <a href="#/new" class="btn btn-primary btn-sm">New Run</a>
     </div>
   </header>
 
@@ -94,6 +97,7 @@
     </div>
   </dialog>
 
+  <script src="vendor/echarts/echarts.min.js"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

@@ -1,370 +1,329 @@
-import { fmtDuration, fmtPct } from './lib.js';
+// ECharts renders every chart. Vendor bundle: vendor/echarts/echarts.min.js (Apache-2.0).
+import { agentColor, fmtCost, fmtDuration, fmtPct } from './lib.js';
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
+const THEMES = {
+  light: { text: '#0F172A', muted: '#475569', line: '#E2E8F0', grid: '#E2E8F0', surface: '#FFFFFF' },
+  dark: { text: '#F1F5F9', muted: '#94A3B8', line: '#262F40', grid: '#262F40', surface: '#131720' },
+};
 
-function svgEl(tag, attrs = {}, text = null) {
-  const el = document.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v != null) el.setAttribute(k, String(v));
-  }
-  if (text != null) el.textContent = text;
-  return el;
+const instances = new Set();
+let resizeBound = false;
+
+function isDark() {
+  if (typeof document === 'undefined' || !document.documentElement) return false;
+  return document.documentElement.getAttribute('data-theme') === 'dark';
 }
 
-function niceMax(val) {
-  if (!(val > 0)) return 1;
-  const exp = 10 ** Math.floor(Math.log10(val));
-  for (const mult of [1, 1.5, 2, 2.5, 5, 10]) {
-    if (mult * exp >= val) return mult * exp;
-  }
-  return val * 1.1;
+function tokens() {
+  return THEMES[isDark() ? 'dark' : 'light'];
 }
 
-/** Pass rate with 95% Wilson CI whiskers per column */
-export function renderPassRateChart(columns) {
-  const wrap = document.createElement('section');
-  wrap.className = 'chart-card';
-
-  const head = document.createElement('div');
-  head.className = 'chart-head';
-  const title = document.createElement('h3');
-  title.textContent = 'Pass Rate & 95% CI';
-  const sub = document.createElement('span');
-  sub.className = 'muted';
-  sub.textContent = 'Wilson 95% confidence interval';
-  head.append(title, sub);
-  wrap.append(head);
-
-  const active = columns.filter((c) => c.total > 0);
-  if (!active.length) {
-    const empty = document.createElement('p');
-    empty.className = 'muted';
-    empty.textContent = 'No completed attempts yet.';
-    wrap.append(empty);
-    return wrap;
-  }
-
-  const rowH = 34;
-  const W = 540;
-  const padL = 148;
-  const padR = 132;
-  const padT = 10;
-  const padB = 22;
-  const H = padT + active.length * rowH + padB;
-  const plotW = W - padL - padR;
-  const X = (r) => padL + r * plotW;
-
-  const summaries = active.map((col) => {
-    const rate = col.passRate ?? 0;
-    const ci = col.ci || [rate, rate];
-    const errs = col.errors || 0;
-    return `${col.agentName} (${col.modelLabel}): ${fmtPct(rate)} (${col.passed}/${col.total}, ${errs} errors), 95% CI ${fmtPct(ci[0])}–${fmtPct(ci[1])}`;
-  });
-
-  const svg = svgEl('svg', {
-    class: 'chart-svg',
-    viewBox: `0 0 ${W} ${H}`,
-    role: 'img',
-    'aria-label': `Pass rate with 95 percent confidence intervals: ${summaries.join('; ')}`,
-  });
-
-  for (const tick of [0, 0.25, 0.5, 0.75, 1]) {
-    const x = X(tick);
-    svg.append(svgEl('line', { class: 'svg-grid', x1: x, x2: x, y1: padT, y2: H - padB }));
-    svg.append(svgEl('text', { class: 'svg-tick', x, y: H - 6, 'text-anchor': 'middle' }, `${tick * 100}%`));
-  }
-
-  active.forEach((col, i) => {
-    const cy = padT + i * rowH + rowH / 2;
-    const rate = col.passRate ?? 0;
-    const ci = col.ci || [rate, rate];
-    const errs = col.errors || 0;
-    const g = svgEl('g', { class: 'svg-row' });
-    g.append(svgEl('title', {}, summaries[i]));
-    const rawLabel = col.model ? `${col.agentName} · ${col.model}` : col.agentName;
-    const labelText = rawLabel.length > 21 ? `${rawLabel.slice(0, 20)}…` : rawLabel;
-    g.append(svgEl('text', { class: 'svg-label', x: padL - 8, y: cy + 4, 'text-anchor': 'end' }, labelText));
-
-    // Track + rate bar
-    g.append(svgEl('rect', { class: 'svg-track', x: padL, y: cy - 7, width: plotW, height: 14, rx: 2 }));
-    g.append(svgEl('rect', { class: 'svg-bar', x: padL, y: cy - 7, width: Math.max(2, rate * plotW), height: 14, rx: 2 }));
-
-    // 95% CI whisker
-    const xLo = X(ci[0]);
-    const xHi = X(ci[1]);
-    g.append(svgEl('line', { class: 'svg-ci', x1: xLo, x2: xHi, y1: cy, y2: cy }));
-    g.append(svgEl('line', { class: 'svg-ci', x1: xLo, x2: xLo, y1: cy - 4, y2: cy + 4 }));
-    g.append(svgEl('line', { class: 'svg-ci', x1: xHi, x2: xHi, y1: cy - 4, y2: cy + 4 }));
-
-    g.append(
-      svgEl(
-        'text',
-        { class: 'svg-val', x: padL + plotW + 8, y: cy + 4 },
-        `${fmtPct(rate)} (${col.passed}/${col.total}, ${errs} err)`
-      )
-    );
-    svg.append(g);
-  });
-
-  const scroll = document.createElement('div');
-  scroll.className = 'chart-scroll';
-  scroll.append(svg);
-  wrap.append(scroll);
-  return wrap;
+function echartsLib() {
+  if (typeof window === 'undefined' || !window.echarts) return null;
+  return typeof window.echarts.init === 'function' ? window.echarts : null;
 }
 
-/** Time distribution per column (min-max range, median mark, and attempt dots) */
-export function renderTimeDistChart(columns) {
-  const wrap = document.createElement('section');
-  wrap.className = 'chart-card';
+function reducedMotion() {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches === true;
+}
 
-  const head = document.createElement('div');
-  head.className = 'chart-head';
-  const title = document.createElement('h3');
-  title.textContent = 'Time Distribution';
-  const sub = document.createElement('span');
-  sub.className = 'muted';
-  sub.textContent = 'Min–max range, median bar, individual attempts';
-  head.append(title, sub);
-  wrap.append(head);
+function colLabel(col) {
+  return col.model ? `${col.agentName} · ${col.model}` : col.agentName;
+}
 
-  const active = columns.filter((c) => c.durations && c.durations.length);
-  if (!active.length) {
-    const empty = document.createElement('p');
-    empty.className = 'muted';
-    empty.textContent = 'No duration data yet.';
-    wrap.append(empty);
-    return wrap;
-  }
+function avgCost(col) {
+  if (typeof col.totalCost !== 'number' || !Number.isFinite(col.totalCost)) return null;
+  const tasks = col.completedCount || col.total || 0;
+  return tasks ? col.totalCost / tasks : null;
+}
 
-  const maxMs = niceMax(Math.max(...active.flatMap((c) => c.durations)));
-  const rowH = 34;
-  const W = 520;
-  const padL = 148;
-  const padR = 76;
-  const padT = 10;
-  const padB = 22;
-  const H = padT + active.length * rowH + padB;
-  const plotW = W - padL - padR;
-  const X = (ms) => padL + (ms / maxMs) * plotW;
+function avgTime(col) {
+  return typeof col.avgDurationMs === 'number' && Number.isFinite(col.avgDurationMs) ? col.avgDurationMs : null;
+}
 
-  const summaries = active.map((col) => {
-    const min = Math.min(...col.durations);
-    const max = Math.max(...col.durations);
-    const med = col.medianDurationMs ?? min;
-    return `${col.agentName}: median ${fmtDuration(med)}, min ${fmtDuration(min)}, max ${fmtDuration(max)} (${col.durations.length} attempts)`;
+function bindResize() {
+  if (resizeBound || typeof window === 'undefined' || !window.addEventListener) return;
+  resizeBound = true;
+  window.addEventListener('resize', () => {
+    pruneCharts();
+    for (const entry of instances) entry.chart.resize();
   });
+}
 
-  const svg = svgEl('svg', {
-    class: 'chart-svg',
-    viewBox: `0 0 ${W} ${H}`,
-    role: 'img',
-    'aria-label': `Attempt duration distribution: ${summaries.join('; ')}`,
-  });
-
-  for (let i = 0; i <= 4; i++) {
-    const v = (maxMs * i) / 4;
-    const x = X(v);
-    svg.append(svgEl('line', { class: 'svg-grid', x1: x, x2: x, y1: padT, y2: H - padB }));
-    svg.append(svgEl('text', { class: 'svg-tick', x, y: H - 6, 'text-anchor': 'middle' }, fmtDuration(v)));
-  }
-
-  active.forEach((col, i) => {
-    const cy = padT + i * rowH + rowH / 2;
-    const min = Math.min(...col.durations);
-    const max = Math.max(...col.durations);
-    const med = col.medianDurationMs ?? min;
-    const g = svgEl('g', { class: 'svg-row' });
-    g.append(svgEl('title', {}, summaries[i]));
-    const rawLabel = col.model ? `${col.agentName} · ${col.model}` : col.agentName;
-    const labelText = rawLabel.length > 21 ? `${rawLabel.slice(0, 20)}…` : rawLabel;
-    g.append(svgEl('text', { class: 'svg-label', x: padL - 8, y: cy + 4, 'text-anchor': 'end' }, labelText));
-
-    g.append(svgEl('line', { class: 'svg-whisker', x1: X(min), x2: X(max), y1: cy, y2: cy }));
-    for (const d of col.durations) {
-      g.append(svgEl('circle', { class: 'svg-dot-sm', cx: X(d), cy, r: 3 }));
+// A redraw replaces the hosts; dispose the charts that left the document.
+function pruneCharts() {
+  for (const entry of instances) {
+    if (entry.host.isConnected === false) {
+      try {
+        entry.chart.dispose();
+      } catch {
+        /* already disposed */
+      }
+      instances.delete(entry);
     }
-    g.append(svgEl('line', { class: 'svg-median', x1: X(med), x2: X(med), y1: cy - 7, y2: cy + 7 }));
-    g.append(svgEl('text', { class: 'svg-val', x: padL + plotW + 8, y: cy + 4 }, fmtDuration(med)));
-    svg.append(g);
-  });
-
-  const scroll = document.createElement('div');
-  scroll.className = 'chart-scroll';
-  scroll.append(svg);
-  wrap.append(scroll);
-  return wrap;
+  }
 }
 
-/** Head-to-head scatter of two chosen columns */
-export function renderHeadToHeadChart(matrix, colAKey, colBKey, onSelectCols) {
-  const wrap = document.createElement('section');
-  wrap.className = 'chart-card';
-
-  const cols = matrix.columns || [];
-  const head = document.createElement('div');
-  head.className = 'chart-head';
-  const title = document.createElement('h3');
-  title.textContent = 'Head-to-Head Scatter';
-  head.append(title);
-
-  if (cols.length < 2) {
-    const sub = document.createElement('span');
-    sub.className = 'muted';
-    sub.textContent = 'Need at least 2 columns';
-    head.append(sub);
-    wrap.append(head);
-    const empty = document.createElement('p');
-    empty.className = 'muted';
-    empty.textContent = 'Run 2 or more agent configurations to compare head-to-head.';
-    wrap.append(empty);
-    return wrap;
-  }
-
-  const keyA = cols.some((c) => c.key === colAKey) ? colAKey : cols[0].key;
-  const keyB = cols.some((c) => c.key === colBKey && c.key !== keyA)
-    ? colBKey
-    : (cols.find((c) => c.key !== keyA) || cols[0]).key;
-
-  const controls = document.createElement('div');
-  controls.className = 'scatter-controls';
-
-  const makeSel = (id, labelTxt, selectedKey, onChange) => {
-    const lbl = document.createElement('label');
-    lbl.className = 'sr-only';
-    lbl.setAttribute('for', id);
-    lbl.textContent = labelTxt;
-    const sel = document.createElement('select');
-    sel.id = id;
-    sel.name = id;
-    sel.className = 'compact-select';
-    sel.setAttribute('data-focus-key', `chart:${id}`);
-    sel.setAttribute('aria-label', labelTxt);
-    for (const c of cols) {
-      const opt = document.createElement('option');
-      opt.value = c.key;
-      opt.textContent = `${c.agentName} (${c.modelLabel})`;
-      if (c.key === selectedKey) opt.selected = true;
-      sel.append(opt);
-    }
-    sel.addEventListener('change', () => onChange(sel.value));
-    return [lbl, sel];
+// Safe for the DOM-less unit tests and for a browser where the vendor script failed to load.
+function mount(host, buildOption) {
+  const ec = echartsLib();
+  if (!ec) return;
+  const start = () => {
+    if (host.isConnected === false) return;
+    pruneCharts();
+    const chart = ec.init(host, null, { renderer: 'canvas' });
+    chart.setOption(buildOption());
+    instances.add({ host, chart, buildOption });
+    bindResize();
   };
+  if (typeof setTimeout === 'function') setTimeout(start, 0);
+  else start();
+}
 
-  const vs = document.createElement('span');
-  vs.className = 'muted';
-  vs.textContent = 'vs';
-  controls.append(
-    ...makeSel('chart-col-a', 'Horizontal axis agent', keyA, (val) => onSelectCols(val, keyB)),
-    vs,
-    ...makeSel('chart-col-b', 'Vertical axis agent', keyB, (val) => onSelectCols(keyA, val))
-  );
-  head.append(controls);
-  wrap.append(head);
+function chartCard(title, subtitle, ariaLabel, rows, buildOption) {
+  const wrap = document.createElement('section');
+  wrap.className = 'chart-card';
 
-  const colA = cols.find((c) => c.key === keyA);
-  const colB = cols.find((c) => c.key === keyB);
+  const head = document.createElement('div');
+  head.className = 'chart-head';
+  const h3 = document.createElement('h3');
+  h3.textContent = title;
+  const sub = document.createElement('span');
+  sub.className = 'muted';
+  sub.textContent = subtitle;
+  head.append(h3, sub);
 
-  const points = [];
-  for (const row of matrix.rows) {
-    const ca = row.cells[keyA];
-    const cb = row.cells[keyB];
-    if (!ca || !cb || ca.avgDurationMs == null || cb.avgDurationMs == null) continue;
-    const aValid = ca.validCount ?? ca.attemptCount ?? 0;
-    const bValid = cb.validCount ?? cb.attemptCount ?? 0;
-    points.push({
-      title: row.scenario.title || row.scenario.id,
-      x: ca.avgDurationMs,
-      y: cb.avgDurationMs,
-      aPass: aValid > 0 && ca.passedCount === aValid,
-      bPass: bValid > 0 && cb.passedCount === bValid,
-      aRate: ca.passRate,
-      bRate: cb.passRate,
-    });
+  const host = document.createElement('div');
+  host.className = 'chart-host';
+  host.setAttribute('role', 'img');
+  host.setAttribute('aria-label', ariaLabel);
+
+  // Always present, so the values survive a canvas renderer and a failed vendor script.
+  const list = document.createElement('ul');
+  list.className = 'sr-only chart-data';
+  for (const row of rows) {
+    const li = document.createElement('li');
+    li.textContent = `${row.label}: ${row.value}`;
+    list.append(li);
   }
+  host.append(list);
 
-  if (!points.length) {
+  if (!rows.length) {
     const empty = document.createElement('p');
-    empty.className = 'muted';
-    empty.textContent = 'No overlapping completed tasks for these two columns.';
-    wrap.append(empty);
-    return wrap;
+    empty.className = 'muted chart-empty';
+    empty.textContent = 'No completed attempts yet.';
+    host.append(empty);
   }
 
-  const maxVal = niceMax(Math.max(...points.flatMap((p) => [p.x, p.y])));
-  const W = 430;
-  const H = 230;
-  const m = { l: 66, r: 16, t: 12, b: 36 };
-  const plotW = W - m.l - m.r;
-  const plotH = H - m.t - m.b;
-  const X = (v) => m.l + (v / maxVal) * plotW;
-  const Y = (v) => m.t + (1 - v / maxVal) * plotH;
-
-  const pointSummaries = points.map(
-    (p) => `${p.title}: ${colA.agentName} ${fmtPct(p.aRate)} in ${fmtDuration(p.x)}, ${colB.agentName} ${fmtPct(p.bRate)} in ${fmtDuration(p.y)}`
-  );
-
-  const svg = svgEl('svg', {
-    class: 'chart-svg',
-    viewBox: `0 0 ${W} ${H}`,
-    role: 'img',
-    'aria-label': `Duration scatter comparing ${colA.agentName} and ${colB.agentName}: ${pointSummaries.join('; ')}`,
-  });
-
-  // Grid + diagonal parity line
-  for (let i = 0; i <= 4; i++) {
-    const v = (maxVal * i) / 4;
-    svg.append(svgEl('line', { class: 'svg-grid', x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v) }));
-    svg.append(svgEl('line', { class: 'svg-grid', x1: X(v), x2: X(v), y1: m.t, y2: H - m.b }));
-    svg.append(svgEl('text', { class: 'svg-tick', x: m.l - 6, y: Y(v) + 4, 'text-anchor': 'end' }, fmtDuration(v)));
-    svg.append(svgEl('text', { class: 'svg-tick', x: X(v), y: H - m.b + 14, 'text-anchor': 'middle' }, fmtDuration(v)));
-  }
-  svg.append(svgEl('line', { class: 'svg-diag', x1: X(0), y1: Y(0), x2: X(maxVal), y2: Y(maxVal) }));
-  svg.append(svgEl('text', { class: 'svg-tick', x: (m.l + W - m.r) / 2, y: H - 4, 'text-anchor': 'middle' }, `${colA.agentName} time`));
-  const yMid = (m.t + H - m.b) / 2;
-  svg.append(
-    svgEl(
-      'text',
-      { class: 'svg-tick', x: 12, y: yMid, 'text-anchor': 'middle', transform: `rotate(-90 12 ${yMid})` },
-      `${colB.agentName} time`
-    )
-  );
-
-  for (let idx = 0; idx < points.length; idx++) {
-    const p = points[idx];
-    const cls = p.aPass && p.bPass ? 'svg-dot ok' : !p.aPass && !p.bPass ? 'svg-dot bad' : 'svg-dot warn';
-    const g = svgEl('g');
-    g.append(
-      svgEl(
-        'title',
-        {},
-        `${p.title}\n${colA.agentName}: ${fmtPct(p.aRate)} (${fmtDuration(p.x)})\n${colB.agentName}: ${fmtPct(p.bRate)} (${fmtDuration(p.y)})`
-      )
-    );
-    g.append(svgEl('circle', { class: cls, cx: X(p.x), cy: Y(p.y), r: 5 }));
-    svg.append(g);
-  }
-
-  const scroll = document.createElement('div');
-  scroll.className = 'chart-scroll';
-  scroll.append(svg);
-  wrap.append(scroll);
-
-  const legend = document.createElement('div');
-  legend.className = 'chart-legend';
-  for (const [dotCls, label] of [
-    ['ok', 'Both passed all'],
-    ['warn', 'One passed all'],
-    ['bad', 'Neither passed all'],
-  ]) {
-    const item = document.createElement('span');
-    item.className = 'chart-legend-item';
-    const dot = document.createElement('span');
-    dot.className = `legend-dot ${dotCls}`;
-    dot.setAttribute('aria-hidden', 'true');
-    item.append(dot, document.createTextNode(label));
-    legend.append(item);
-  }
-  wrap.append(legend);
+  wrap.append(head, host);
+  if (rows.length) mount(host, buildOption);
   return wrap;
+}
+
+function barRows(columns, valueOf, dir) {
+  const rows = columns
+    .map((col, index) => ({ col, index, value: valueOf(col) }))
+    .filter((r) => typeof r.value === 'number' && Number.isFinite(r.value));
+  rows.sort((a, b) => (dir === 'desc' ? b.value - a.value : a.value - b.value));
+  return rows;
+}
+
+function barOption(rows, labelFmt, axisFmt, direction, max, interval) {
+  const t = tokens();
+  return {
+    animation: !reducedMotion(),
+    grid: { left: 8, right: 76, top: 8, bottom: 24, containLabel: true },
+    tooltip: {
+      trigger: 'item',
+      formatter: (p) => `${colLabel(rows[p.dataIndex].col)}\n${labelFmt(p.value)} (${direction})`,
+    },
+    xAxis: {
+      type: 'value',
+      max,
+      interval,
+      splitNumber: 4,
+      axisLabel: { color: t.muted, formatter: (v) => axisFmt(v), hideOverlap: true },
+      splitLine: { lineStyle: { color: t.grid } },
+    },
+    yAxis: {
+      type: 'category',
+      inverse: true,
+      data: rows.map((r) => colLabel(r.col)),
+      axisLabel: { color: t.text, fontSize: 11, width: 150, overflow: 'truncate' },
+      axisLine: { lineStyle: { color: t.line } },
+      axisTick: { show: false },
+    },
+    series: [
+      {
+        type: 'bar',
+        barMaxWidth: 16,
+        data: rows.map((r) => ({
+          value: r.value,
+          itemStyle: { color: agentColor(r.index), borderRadius: [0, 3, 3, 0] },
+        })),
+        label: {
+          show: true,
+          position: 'right',
+          color: t.text,
+          fontSize: 11,
+          formatter: (p) => labelFmt(p.value),
+        },
+      },
+    ],
+  };
+}
+
+function barChart(columns, cfg) {
+  const rows = barRows(columns, cfg.value, cfg.dir).map((r) => ({
+    index: r.index,
+    label: colLabel(r.col),
+    value: cfg.format(r.value),
+  }));
+  const aria = `${cfg.title} (${cfg.direction}). ${rows.map((r) => `${r.label}: ${r.value}`).join('; ')}`;
+  return chartCard(cfg.title, cfg.direction, aria, rows, () =>
+    barOption(barRows(columns, cfg.value, cfg.dir), cfg.format, cfg.axis, cfg.direction, cfg.max, cfg.interval)
+  );
+}
+
+function scatterPoints(columns, xOf) {
+  return columns
+    .map((col, index) => ({ col, index, x: xOf(col), rate: col.passRate }))
+    .filter((p) => typeof p.x === 'number' && Number.isFinite(p.x) && typeof p.rate === 'number')
+    .sort((a, b) => a.x - b.x);
+}
+
+function scatterOption(points, xLabel, xFmt) {
+  const t = tokens();
+  return {
+    animation: !reducedMotion(),
+    grid: { left: 8, right: 92, top: 34, bottom: 30, containLabel: true },
+    tooltip: {
+      trigger: 'item',
+      formatter: (p) => {
+        const d = points[p.dataIndex];
+        return `${colLabel(d.col)}\nSolve rate: ${fmtPct(d.rate)}\n${xLabel}: ${xFmt(d.x)}\nAvg time: ${fmtDuration(avgTime(d.col))}`;
+      },
+    },
+    xAxis: {
+      type: 'value',
+      name: xLabel,
+      nameLocation: 'middle',
+      nameGap: 24,
+      splitNumber: 4,
+      nameTextStyle: { color: t.muted },
+      axisLabel: { color: t.muted, formatter: (v) => xFmt(v), hideOverlap: true },
+      splitLine: { lineStyle: { color: t.grid } },
+    },
+    yAxis: {
+      type: 'value',
+      min: 0,
+      max: 100,
+      interval: 25,
+      name: 'Solve rate (%)',
+      nameTextStyle: { color: t.muted },
+      axisLabel: { color: t.muted, formatter: '{value}%' },
+      splitLine: { lineStyle: { color: t.grid } },
+    },
+    series: [
+      {
+        type: 'scatter',
+        symbolSize: 13,
+        data: points.map((d) => ({
+          value: [d.x, d.rate * 100],
+          name: d.col.agentName,
+          itemStyle: { color: agentColor(d.index), borderColor: t.surface, borderWidth: 2 },
+        })),
+        label: {
+          show: true,
+          position: 'right',
+          color: t.text,
+          fontSize: 10,
+          formatter: (p) => p.name,
+        },
+      },
+    ],
+  };
+}
+
+function scatterChart(columns, cfg) {
+  const points = scatterPoints(columns, cfg.value);
+  const rows = points.map((d) => ({
+    label: colLabel(d.col),
+    value: `${fmtPct(d.rate)} at ${cfg.format(d.x)}`,
+  }));
+  const aria = `${cfg.title} (higher is better). ${rows.map((r) => `${r.label}: ${r.value}`).join('; ')}`;
+  const card = chartCard(cfg.title, cfg.subtitle, aria, rows, () => scatterOption(points, cfg.axisLabel, cfg.format));
+  card.className = 'chart-card scatter-chart';
+  return card;
+}
+
+/** Solve rate by agent, best first. */
+export function renderSolveRateChart(columns) {
+  return barChart(columns || [], {
+    title: 'Solve Rate',
+    direction: 'Higher is better',
+    value: (c) => (typeof c.passRate === 'number' ? c.passRate : null),
+    format: (v) => fmtPct(v),
+    axis: (v) => `${Math.round(v * 100)}%`,
+    dir: 'desc',
+    max: 1,
+    interval: 0.25,
+  });
+}
+
+/** Average cost per completed task, cheapest first. */
+export function renderCostChart(columns) {
+  return barChart(columns || [], {
+    title: 'Avg Cost per Task',
+    direction: 'Lower is better',
+    value: avgCost,
+    format: (v) => fmtCost(v),
+    axis: (v) => `$${Number(v).toFixed(2)}`,
+    dir: 'asc',
+  });
+}
+
+/** Average time per completed task, fastest first. */
+export function renderTimeChart(columns) {
+  return barChart(columns || [], {
+    title: 'Avg Time per Task',
+    direction: 'Lower is better',
+    value: avgTime,
+    format: (v) => fmtDuration(v),
+    axis: (v) => (v >= 60000 ? `${Math.round(v / 60000)}m` : `${Math.round(v / 1000)}s`),
+    dir: 'asc',
+  });
+}
+
+export function renderSolveVsCostChart(columns) {
+  return scatterChart(columns || [], {
+    title: 'Solve Rate vs Cost',
+    subtitle: 'Higher and further left is better',
+    value: avgCost,
+    format: (v) => fmtCost(v),
+    axisLabel: 'Avg cost per task ($)',
+  });
+}
+
+export function renderSolveVsTimeChart(columns) {
+  return scatterChart(columns || [], {
+    title: 'Solve Rate vs Time',
+    subtitle: 'Higher and further left is better',
+    value: avgTime,
+    format: (v) => fmtDuration(v),
+    axisLabel: 'Avg time per task',
+  });
+}
+
+/** Re-apply the light/dark option colors after the theme toggle. */
+export function refreshChartTheme() {
+  pruneCharts();
+  for (const entry of instances) {
+    try {
+      entry.chart.setOption(entry.buildOption(), true);
+    } catch {
+      /* a disposed canvas must not break the theme toggle */
+    }
+  }
 }
