@@ -206,14 +206,24 @@ export function buildRunHash(runId, state) {
 
 // ---------- Fun suite & Showcase helpers ----------
 
-/** A scenario without hasSolution has no reference answer: oracle/no-op cannot run it. */
+/** A scenario with hasSolution false has no reference answer: oracle/no-op cannot run it. */
 export function scenarioHasSolution(scenario) {
   return !(scenario && scenario.hasSolution === false);
 }
 
+/** Built-ins are unusable only when no selected task has a reference solution. */
 export function builtinsDisabled(scenarios, selectedIds) {
   const selected = selectedIds instanceof Set ? selectedIds : new Set(selectedIds || []);
-  return (scenarios || []).some((s) => selected.has(s.id) && !scenarioHasSolution(s));
+  const chosen = (scenarios || []).filter((s) => selected.has(s.id));
+  return chosen.length > 0 && chosen.every((s) => !scenarioHasSolution(s));
+}
+
+/** Checked agent ids safe to send: a disabled built-in never reaches the run payload. */
+export function startableAgentIds(agents, selectedIds, builtinsBlocked) {
+  const selected = selectedIds instanceof Set ? selectedIds : new Set(selectedIds || []);
+  return (agents || [])
+    .filter((a) => selected.has(a.id) && !(builtinsBlocked && a.builtin))
+    .map((a) => a.id);
 }
 
 export function defaultSuite(scenarios) {

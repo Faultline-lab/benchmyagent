@@ -268,6 +268,11 @@ h3 {
   min-width: 0;
 }
 
+.runs-filter {
+  /* Grow the runs filter before wrapping so its placeholder is never clipped. */
+  flex: 1 1 220px;
+}
+
 /* Controls & Inputs */
 button, .btn, input, select, textarea {
   font: inherit;
@@ -1033,6 +1038,14 @@ textarea {
 
 .agent-row:last-child {
   border-bottom: none;
+}
+
+.agent-row-disabled {
+  opacity: 0.55;
+}
+
+.agent-row-disabled label {
+  cursor: not-allowed;
 }
 
 .agent-config {

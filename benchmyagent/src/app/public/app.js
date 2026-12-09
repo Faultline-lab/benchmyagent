@@ -30,6 +30,7 @@ import {
   sortLeaderboard,
   sortMatrixRows,
   sortRuns,
+  startableAgentIds,
   validRating,
 } from './lib.js';
 import {
@@ -814,10 +815,11 @@ async function renderRunsList(token = routeToken) {
         h('input', {
           id: 'runs-filter-input',
           name: 'filter',
+          className: 'runs-filter',
           type: 'search',
           autocomplete: 'off',
           spellcheck: 'false',
-          placeholder: 'Filter runs by name, agent, status…',
+          placeholder: 'Filter runs…',
           value: query,
           onInput: (e) => {
             const pos = e.target.selectionStart;
@@ -1045,7 +1047,8 @@ async function renderNewRun(token = routeToken) {
 
   const requestStart = () => {
     if (submitting) return;
-    if (!selectedAgents.size) {
+    const runAgents = startableAgentIds(agents, selectedAgents, builtinsDisabled(scenarios, selectedScenarios));
+    if (!runAgents.length) {
       submitError = 'Select at least one agent.';
       draw();
       return;
@@ -1063,13 +1066,13 @@ async function renderNewRun(token = routeToken) {
     }
 
     const payload = {
-      agents: [...selectedAgents],
+      agents: runAgents,
       scenarios: [...selectedScenarios],
       repeat: repNum,
       models: {},
       efforts: {},
     };
-    for (const id of selectedAgents) {
+    for (const id of runAgents) {
       if (models[id] && models[id].trim()) payload.models[id] = models[id].trim();
       if (efforts[id]) payload.efforts[id] = efforts[id];
     }
@@ -1077,11 +1080,11 @@ async function renderNewRun(token = routeToken) {
       payload.timeoutSec = Number(timeoutSec);
     }
 
-    const agentNames = [...selectedAgents]
+    const agentNames = runAgents
       .map((id) => agents.find((a) => a.id === id)?.name || id)
       .join(', ');
-    const total = selectedAgents.size * selectedScenarios.size * repNum;
-    const usesAi = agents.some((a) => selectedAgents.has(a.id) && !a.builtin);
+    const total = runAgents.length * selectedScenarios.size * repNum;
+    const usesAi = agents.some((a) => runAgents.includes(a.id) && !a.builtin);
     const message =
       `Start ${agentNames} on ${selectedScenarios.size} task${selectedScenarios.size === 1 ? '' : 's'} × ${repNum} repeat${repNum === 1 ? '' : 's'} = ${total} attempts? ` +
       (usesAi
@@ -1138,13 +1141,14 @@ async function renderNewRun(token = routeToken) {
       const effortId = `ag-effort-${ag.id}`;
       return h(
         'div',
-        { className: 'agent-row' },
+        { className: allowSelect ? 'agent-row' : 'agent-row agent-row-disabled' },
         h('input', {
           id: cbId,
           name: 'agents',
           type: 'checkbox',
           checked,
           disabled: !allowSelect,
+          'aria-disabled': allowSelect ? null : 'true',
           onChange: (e) => {
             if (e.target.checked) selectedAgents.add(ag.id);
             else selectedAgents.delete(ag.id);

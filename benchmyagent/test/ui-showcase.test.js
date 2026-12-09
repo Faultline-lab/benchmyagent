@@ -80,20 +80,39 @@ test('defaultSuite preselects fun whenever the suite exists', async () => {
   assert.equal(lib.defaultSuite([]), 'all');
 });
 
-test('builtinsDisabled greys oracle/no-op only for selected tasks without a solution', async () => {
+test('builtinsDisabled greys oracle/no-op only when no selected task has a solution', async () => {
   const lib = await loadLib();
   const scenarios = [
     { id: 'fun-hexagon', suites: ['fun'], hasSolution: false },
+    { id: 'fun-moba', suites: ['fun'], hasSolution: false },
     { id: 'csv-parser', suites: ['quick'], hasSolution: true },
     { id: 'legacy', suites: ['quick'] },
   ];
   assert.equal(lib.scenarioHasSolution(scenarios[0]), false);
-  assert.equal(lib.scenarioHasSolution(scenarios[1]), true);
-  assert.equal(lib.scenarioHasSolution(scenarios[2]), true, 'a missing hasSolution must not grey built-ins');
+  assert.equal(lib.scenarioHasSolution(scenarios[2]), true);
+  assert.equal(lib.scenarioHasSolution(scenarios[3]), true, 'a missing hasSolution must not grey built-ins');
   assert.equal(lib.builtinsDisabled(scenarios, new Set(['fun-hexagon'])), true);
-  assert.equal(lib.builtinsDisabled(scenarios, ['fun-hexagon', 'csv-parser']), true);
+  assert.equal(lib.builtinsDisabled(scenarios, ['fun-hexagon', 'fun-moba']), true);
+  assert.equal(
+    lib.builtinsDisabled(scenarios, new Set(['fun-hexagon', 'csv-parser'])),
+    false,
+    'a mixed selection still has tasks a built-in can run, so it stays enabled'
+  );
   assert.equal(lib.builtinsDisabled(scenarios, new Set(['csv-parser', 'legacy'])), false);
   assert.equal(lib.builtinsDisabled(scenarios, []), false);
+});
+
+test('startableAgentIds never sends a disabled built-in in the run payload', async () => {
+  const lib = await loadLib();
+  const agents = [
+    { id: 'claude', builtin: false },
+    { id: 'oracle', builtin: true },
+    { id: 'noop', builtin: true },
+  ];
+  assert.deepEqual(lib.startableAgentIds(agents, new Set(['claude', 'oracle']), true), ['claude']);
+  assert.deepEqual(lib.startableAgentIds(agents, ['oracle', 'noop'], true), []);
+  assert.deepEqual(lib.startableAgentIds(agents, new Set(['claude', 'oracle', 'noop']), false), ['claude', 'oracle', 'noop']);
+  assert.deepEqual(lib.startableAgentIds(agents, [], true), []);
 });
 
 test('parseHash routes showcase pages and keeps the run id', async () => {
@@ -158,8 +177,12 @@ test('CSS: page scrolls only inside tables, charts shrink, and the sticky bar ha
   const css = fs.readFileSync(CSS_PATH, 'utf8');
   // Absolute .sr-only text inside an unpositioned scroll wrapper widened the page to 421px at 390px.
   assert.match(css, /\.table-scroll\s*\{[^}]*position:\s*relative/);
+  assert.match(css, /\.table-scroll\s*\{[^}]*overflow-x:\s*auto/);
   assert.match(css, /\.matrix-wrap\s*\{[^}]*position:\s*relative/);
   assert.match(css, /\.charts-strip\s*>\s*\*[\s\S]*?min-width:\s*0/);
+  // Disabled built-in rows are visibly greyed, and the runs filter grows before it wraps.
+  assert.match(css, /\.agent-row-disabled\s*\{[^}]*opacity:\s*0\.\d+/);
+  assert.match(css, /\.runs-filter\s*\{[^}]*flex:\s*1 1 220px/);
   // Sticky top bar: the real (possibly wrapped) height is measured into --topbar-h.
   assert.match(css, /scroll-padding-top:\s*var\(--topbar-h\)/);
   assert.match(css, /scroll-margin-top:\s*var\(--topbar-h\)/);
