@@ -429,6 +429,10 @@ async function start(options = {}) {
           difficulty: s.difficulty,
           render: s.render || null,
           suites: s.suites,
+          preview: s.preview,
+          watchFor: s.watchFor,
+          source: s.source,
+          hasSolution: s.hasSolution,
         }))
       );
     }

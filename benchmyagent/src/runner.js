@@ -31,11 +31,16 @@ function git(cwd, args) {
   return runSync('git', [...GIT_ID, ...args], { cwd, maxBuffer: 32 * 1024 * 1024 });
 }
 
-/** Creates an isolated copy of the scenario's starting snapshot, with a git baseline. */
+/**
+ * Creates an isolated copy of the scenario's starting snapshot, with a git baseline.
+ * Shared assets (e.g. _shared/three) are copied in before the baseline commit, so the agent starts with
+ * them as given files: they never show in its diff or changed-files count.
+ */
 function prepareWorkspace(scenario, workspace) {
   rmrf(workspace);
   fs.mkdirSync(workspace, { recursive: true });
   fs.cpSync(path.join(scenario.dir, 'repo'), workspace, { recursive: true });
+  for (const dir of scenario.assetDirs || []) fs.cpSync(dir, workspace, { recursive: true });
   fs.writeFileSync(path.join(workspace, 'TASK.md'), `# Task: ${scenario.title}\n\n${scenario.task.trim()}\n`);
   // npm strips .gitignore from packages, so installed copies lose the scenario's ignore file and an agent's
   // node_modules would count as its changes. Write one before the baseline commit.
@@ -453,6 +458,25 @@ async function renderPicture(scenario, workspace, outFile) {
 }
 
 /**
+ * The attempts a run will actually make, per agent.
+ * Built-in agents (oracle, no-op) only have something to do where a solution folder exists, so those
+ * jobs are left out entirely instead of recording a meaningless attempt.
+ */
+function planJobs(agents, scenarios, repeat) {
+  return agents.map((agent) => {
+    const jobs = [];
+    for (let rep = 1; rep <= repeat; rep++) {
+      for (const scenario of scenarios) {
+        const hasSolution = typeof scenario.hasSolution === 'boolean' ? scenario.hasSolution : fs.existsSync(path.join(scenario.dir, 'solution'));
+        if (agent.builtin && !hasSolution) continue;
+        jobs.push({ agent, scenario, rep });
+      }
+    }
+    return { agent, jobs };
+  });
+}
+
+/**
  * Runs every (agent x scenario x repeat). Agents run in parallel (different providers),
  * each agent works through its own queue sequentially.
  */
@@ -481,12 +505,14 @@ async function runBenchmark({ agents, scenarios, repeat, timeoutSec, models = {}
 
 async function runQueues({ agents, scenarios, repeat, timeoutSec, models = {}, efforts = {}, outDir, workRoot, parallel, onProgress, onLine }) {
   const results = [];
-  const queues = agents.map((agent) => {
-    const jobs = [];
-    for (let rep = 1; rep <= repeat; rep++) for (const scenario of scenarios) jobs.push({ agent, scenario, rep });
-    return jobs;
-  });
+  const queues = planJobs(agents, scenarios, repeat).map((entry) => entry.jobs);
   const total = queues.reduce((n, q) => n + q.length, 0);
+  if (!total) {
+    throw new Error(
+      'Nothing to run: the built-in oracle and no-op agents only run on scenarios that have a solution folder, ' +
+        'and none of the selected scenarios has one. Pick a real agent or a scenario with a solution.'
+    );
+  }
   let finished = 0;
 
   const worker = async (jobs) => {
@@ -547,4 +573,4 @@ async function renderReferences(scenarios, outDir) {
   return refs;
 }
 
-module.exports = { runBenchmark, runAttempt, renderReferences, captureSite, parseTap, classify, expectedTests, CATEGORY_LABEL };
+module.exports = { runBenchmark, planJobs, runAttempt, renderReferences, captureSite, parseTap, classify, expectedTests, CATEGORY_LABEL };
