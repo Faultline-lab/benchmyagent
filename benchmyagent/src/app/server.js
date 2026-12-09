@@ -9,6 +9,9 @@ const { openInBrowser } = require('../util');
 const { AGENTS, BUILTIN, detectAgents } = require('../agents');
 const { loadScenarios } = require('../scenarios');
 const { createStore, validRunId, EFFORT_LEVELS, readCompleteLines, lineOffset } = require('./runs');
+const { startPreview } = require('./preview');
+
+const VERSION = require('../../package.json').version;
 
 const MAX_BODY = 64 * 1024;
 const MAX_SSE_CLIENTS = 64;
@@ -121,6 +124,7 @@ async function start(options = {}) {
   const clients = new Set();
   const streams = new Set();
   let port = 0;
+  let previewOrigin = null;
 
   const agentIds = new Set([...AGENTS, ...BUILTIN].map((a) => a.id));
   const scenarioIds = new Set(loadScenarios().map((s) => s.id));
@@ -405,6 +409,10 @@ async function start(options = {}) {
       const queryAllowed = /^\/api\/runs\/[^/]+\/(?:events|files(?:\/|$))/.test(pathname);
       if (!authorized(req, res, queryAllowed ? searchParams.get('token') : null)) return;
     }
+    if (pathname === '/api/info') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Method not allowed');
+      return sendJson(res, 200, { version: VERSION, previewOrigin });
+    }
     if (pathname === '/api/agents') {
       if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Method not allowed');
       return sendJson(res, 200, agentRows());
@@ -517,6 +525,15 @@ async function start(options = {}) {
 
   const url = `http://127.0.0.1:${port}`;
   const openUrl = `${url}/?token=${encodeURIComponent(token)}`;
+  let preview;
+  try {
+    preview = await startPreview({ dir, appPort: port });
+  } catch (err) {
+    server.close();
+    if (server.closeAllConnections) server.closeAllConnections();
+    throw err;
+  }
+  previewOrigin = preview.origin;
   if (options.open) openInBrowser(openUrl);
 
   return {
@@ -556,6 +573,7 @@ async function start(options = {}) {
             })
         )
       );
+      await preview.close();
     },
   };
 }

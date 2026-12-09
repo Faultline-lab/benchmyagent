@@ -43,7 +43,7 @@ function selectScenarios(all, { suite, ids }) {
   }
   const name = suite || 'quick';
   const picked = all.filter((s) => s.suites.includes(name));
-  if (!picked.length) throw new Error(`No scenarios in suite "${name}". Use quick or full.`);
+  if (!picked.length) throw new Error(`No scenarios in suite "${name}". Use fun, quick, full or visual.`);
   return picked;
 }
 
