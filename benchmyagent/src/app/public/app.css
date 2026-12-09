@@ -25,6 +25,7 @@
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --radius-card: 10px;
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --topbar-h: 45px;
 }
 
 :root[data-theme="dark"] {
@@ -66,6 +67,11 @@ html, body {
   background: var(--bg);
   color: var(--ink);
   font: 13px/1.45 var(--font-sans);
+}
+
+html {
+  /* Anchor jumps and focus scrolling clear the sticky top bar. */
+  scroll-padding-top: var(--topbar-h);
 }
 
 .sr-only {
@@ -215,6 +221,8 @@ main {
   margin: 0 auto;
   padding: 16px;
   min-width: 0;
+  /* mainEl.focus() after a route change must not put the page head under the top bar. */
+  scroll-margin-top: var(--topbar-h);
 }
 
 .page-head {
@@ -390,7 +398,11 @@ textarea {
 }
 
 .table-scroll {
+  /* Containing block for absolutely positioned .sr-only text, so it cannot widen the page. */
+  position: relative;
   overflow-x: auto;
+  max-width: 100%;
+  min-width: 0;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -660,6 +672,7 @@ textarea {
   border-radius: 6px;
   padding: 10px 12px;
   min-width: 0;
+  position: relative;
 }
 
 .chart-head {
@@ -678,6 +691,7 @@ textarea {
 }
 
 .chart-scroll {
+  position: relative;
   overflow-x: auto;
   max-width: 100%;
 }
@@ -695,6 +709,7 @@ textarea {
 
 /* Matrix Table (Sticky header + sticky task column) */
 .matrix-wrap {
+  position: relative;
   overflow: auto;
   max-height: calc(100vh - 210px);
   background: var(--surface);
@@ -1389,6 +1404,13 @@ textarea {
   grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 16px;
   margin-bottom: 16px;
+  min-width: 0;
+}
+
+.charts-strip > *,
+.overview-charts > * {
+  /* Grid children must be allowed to shrink below their content's min width. */
+  min-width: 0;
 }
 
 .charts-strip .chart-card {
@@ -1608,9 +1630,11 @@ textarea {
 
 .showcase-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  /* 3 previews per row on a wide screen, 2 when it narrows, 1 on a phone. */
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
   gap: 16px;
   margin-top: 14px;
+  min-width: 0;
 }
 
 .showcase-tile {
@@ -1731,5 +1755,12 @@ textarea {
   }
   .preview-frame {
     height: 240px;
+  }
+}
+
+@media (max-width: 480px) {
+  /* A 440px chart cannot fit a phone card; fit it to the card instead of scrolling inside it. */
+  .chart-host {
+    min-width: 0;
   }
 }

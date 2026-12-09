@@ -19,6 +19,7 @@ import {
   fmtPct,
   fmtTokens,
   hydrateRun,
+  notePayload,
   parseDiffLines,
   parseHash,
   parseRunParams,
@@ -3231,7 +3232,9 @@ async function renderShowcase(runId, token = routeToken) {
   const findNote = (agent, scenario, rep) =>
     notesList.find((n) => n && n.agent === agent && n.scenario === scenario && n.rep === rep) || null;
 
-  const makeStars = (agent, scenario, rep, label) => {
+  const makeStars = (agent, scenario, rawRep, label) => {
+    // A legacy attempt may omit rep; the notes API needs a whole number here.
+    const rep = Number.isInteger(rawRep) && rawRep >= 1 ? rawRep : 1;
     let current = validRating(findNote(agent, scenario, rep) && findNote(agent, scenario, rep).rating);
     const buttons = [];
     const paint = () => {
@@ -3253,7 +3256,10 @@ async function renderShowcase(runId, token = routeToken) {
           onClick: async () => {
             const next = current === n ? null : n;
             try {
-              await apiPost(`/api/runs/${encodeURIComponent(runId)}/notes`, { agent, scenario, rep, rating: next, comment: (findNote(agent, scenario, rep) || {}).comment || '' });
+              await apiPost(
+                `/api/runs/${encodeURIComponent(runId)}/notes`,
+                notePayload(agent, scenario, rep, next, (findNote(agent, scenario, rep) || {}).comment || '')
+              );
               const existing = findNote(agent, scenario, rep);
               if (existing) existing.rating = next;
               else notesList.push({ agent, scenario, rep, rating: next, comment: '' });
@@ -3476,6 +3482,15 @@ for (const link of document.querySelectorAll('.skip-link')) {
     mainEl.focus();
   });
 }
+// The sticky top bar wraps on narrow screens: keep anchor and focus scrolling clear of its real height.
+const topbarEl = document.querySelector('.topbar');
+const syncTopbarOffset = () => {
+  if (!topbarEl || !topbarEl.offsetHeight || !document.documentElement?.style) return;
+  document.documentElement.style.setProperty('--topbar-h', `${topbarEl.offsetHeight}px`);
+};
+syncTopbarOffset();
+window.addEventListener('resize', syncTopbarOffset);
+
 initDialogTabs();
 initTheme();
 if (!authToken) {
