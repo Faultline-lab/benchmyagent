@@ -4,62 +4,42 @@ CEO decisions (2026-12-09): ship 4 build tasks (2D arcade game, 3D animated scen
 particle/physics toy). Scoring = hidden tests on the basics + live side-by-side preview + the user's star rating.
 `fun` becomes the default suite selected in the browser app. Bug-fix suites stay (quick, full, visual).
 
-## 1. Scenarios (folder `benchmyagent/scenarios/<id>/`)
+## 1. Scenarios (reused prompts, CEO-approved 2026-12-09)
 
-| id | title | category | difficulty |
-|---|---|---|---|
-| `fun-arcade` | Build a 2D arcade game | game | medium |
-| `fun-3d-scene` | Build a 3D animated solar system | 3d graphics | hard |
-| `fun-landing` | Build a landing page from a brief | web design | easy |
-| `fun-particles` | Build a particle playground | simulation | medium |
+The task prompts are reused verbatim from glancehall_public (MIT, commit dcc4c446, copies in `docs/oss/glancehall/`).
+We do not write our own prompts or reference answers.
 
-`scenario.json` (all four): `"suites": ["fun"]`, `"order"`: 1-4 (fun first), `"timeoutSec": 900`,
-`"preview": "index.html"` (entry file, relative to the workspace), and a `task` text.
+| id | order | source prompt | title | category | timeoutSec |
+|---|---|---|---|---|---|
+| `fun-hexagon` | 1 | `03-hexagon-physics` | Balls bouncing in a spinning hexagon | physics | 900 |
+| `fun-fps` | 2 | `04-fps-arena` | First-person shooter (three.js) | 3D game | 1800 |
+| `fun-landing` | 3 | `01-saas-landing` | Landing page for Driftwood | web design | 900 |
+| `fun-moba` | 4 | `06-moba` | One-lane MOBA (three.js) | 3D game | 1800 |
 
-Rules for every fun scenario:
-- Plain HTML, CSS and JavaScript in the browser. No build step, no npm packages, no CDN or any network URL
-  (`http://`, `https://`, `//host`), no external fonts. Everything works offline from `index.html`.
-- The logic lives in a small plain-script module (no import/export) that works in the browser and in Node, loaded by the page with a
-  plain `<script src>`: the module must work both ways, e.g. end with
-  `if (typeof module !== 'undefined') module.exports = { ... }; else window.X = { ... };`
-- The task text tells the agent the exact module contract below, the visual goal, and "run the tests with npm test".
-- `repo/` is a minimal start: `package.json` (`"test": "node --test test/"`), a stub `index.html`, an empty or stub
-  module that throws "not implemented", and 1-2 public tests in `test/` so the agent can self-check.
-- `hidden/*.test.js` (node:test, CommonJS, no deps) checks the contract deterministically, plus static checks of
-  `index.html`: it exists, loads the module with a relative `<script src>`, has `<meta name="viewport">`, a `<title>`,
-  and contains no network URL. Hidden tests must be fair: they only test what the task text states.
-- `solution/` is a complete, good-looking reference build (the oracle). It must pass every hidden test, and its page
-  must actually run in a browser.
-- The no-op agent must fail at least one hidden test (stubs throw).
+`scenario.json`: `suites: ["fun"]`, `preview: "index.html"`, `task` = the prompt text verbatim followed by one
+added paragraph: "Put the entry page at index.html in this folder. Work offline: no network requests, CDNs or
+external fonts.", `source: { repo: "haohuazheng3/glancehall_public", path: "tasks/<slug>/prompt.txt",
+license: "MIT", commit: "dcc4c446" }`, and `watchFor: [...]` copied from the upstream `task.json` (shown in the
+Showcase as hints for the human rating).
 
-Module contracts (the task text states them verbatim):
+three.js r186 (MIT, from the same repo's `tasks/04-fps-arena/assets/`: `three.module.js`, `three.core.js`,
+`THREE-LICENSE.txt`) is stored ONCE in `benchmyagent/scenarios/_shared/three/`. A scenario lists it with
+`"assets": ["_shared/three"]`; the runner copies those files into the workspace root before the agent starts
+(and excludes them from the agent's diff and "changed files" count, since they are given).
 
-- **fun-arcade** `src/game.js` exports `createGame({ width, height, seed })` returning an object with
-  `step(dtSeconds, input)` where `input = { left, right, launch }` booleans, and `state()` returning
-  `{ score, lives, level, status: 'ready'|'playing'|'won'|'lost', paddle: {x,y,w,h}, ball: {x,y,vx,vy,r},
-  bricks: [{x,y,w,h,alive}] }`. Rules: 3 lives; ball starts on the paddle until `launch`; walls and paddle bounce;
-  a hit brick dies and adds 10 points; ball below the bottom costs a life and resets to the paddle; 0 lives =
-  `lost`; all bricks dead = next level with more bricks (level 3 cleared = `won`). Same seed = same game.
-  The page draws it on a `<canvas>`, keyboard (arrows/A-D, space) and mouse/touch control, shows score/lives/level.
-- **fun-3d-scene** `src/scene.js` exports `createScene()` returning `{ planets: [{ name, radius, orbitRadius,
-  periodSeconds, color }], positionAt(name, tSeconds) -> {x,y,z}, project(point, camera, width, height) ->
-  {x, y, depth} | null }` with `camera = { yaw, pitch, distance, fov }` (fov in degrees, looking at the origin).
-  At least 5 planets plus a sun at the origin; circular orbits in the x-z plane; `positionAt` is periodic in
-  `periodSeconds`; `project` is a correct perspective projection (centre of screen for the origin, null for points
-  behind the camera, larger depth = farther). The page renders an animated 3D scene with WebGL or 2D canvas, the
-  user can drag to orbit the camera and scroll to zoom.
-- **fun-landing** a landing page for a fictional coffee roaster "Ember & Oak" from the brief in the task text:
-  hero with a headline and a call-to-action button, a menu section with exactly 3 coffees with prices, a
-  testimonials section, and a contact form (name, email, message) whose every input has a `<label>`. Module
-  `src/cart.js` exports `createCart()` with `add(id)`, `remove(id)`, `total()` (sum of prices in cents, from the
-  menu data `MENU` it also exports) and `count()`. Static checks: one `<h1>`, headings in order, every `<img>` has
-  `alt`, a `@media` rule in the CSS, no network URLs.
-- **fun-particles** `src/world.js` exports `createWorld({ width, height, seed, gravity })` returning
-  `{ spawn(x, y, n), step(dtSeconds), particles() -> [{x,y,vx,vy,r}], setGravity(g), clear() }`. Particles fall
-  with gravity, bounce off the four walls losing some energy, never leave the box, collide with each other
-  (no two particles overlap by more than 1 px after `step`), same seed = same result, `step` with 500 particles
-  takes under 50 ms. The page spawns particles on click/drag, has sliders for gravity and bounciness and a clear
-  button, and runs smoothly.
+No `solution/`: fun scenarios have no reference answer. The built-in oracle and no-op agents only run on scenarios
+that have a `solution/` folder; for others they are skipped (no attempt recorded) and the app greys them out.
+
+`repo/`: only what the prompt says is provided (`three.*` via assets for fun-fps and fun-moba; nothing else), plus
+a `package.json` whose `test` script runs the visible checks in `test/` (copies of the generic checks below).
+
+`hidden/*.test.js` (node:test, CommonJS, no deps, < 5 s): only generic, fair "it is a real offline page" checks:
+`index.html` exists; has a `<title>` and `<meta name="viewport">`; no `http://`, `https://` or protocol-relative
+`//` URLs in any .html/.css/.js file (except inside the given three.* files); every local `src`/`href`/`import`
+target exists; every non-module .js file parses (`node --check`); for fun-fps/fun-moba `index.html` imports
+`./three.module.js` and the three.* files are byte-identical to the given ones; for fun-hexagon a `<canvas>` exists;
+for fun-landing the page text mentions "Driftwood" and the four feature names from the prompt. No-op must fail
+(the starting folder has no index.html).
 
 ## 2. Saving the built site (runner)
 
@@ -84,8 +64,15 @@ preview origin: `GET /api/info` returns `{ version, previewOrigin }` (token requ
 The UI embeds previews as `<iframe sandbox="allow-scripts allow-pointer-lock" src="<previewOrigin>/<runId>/<site path>">`
 (no allow-same-origin, no forms, no popups).
 
-## 4. UI (later wave, after the design brief)
+## 4. UI
 
 Design brief: `docs/design-brief.md` (inspired by artificialanalysis.ai). New Run preselects the `fun` suite. A run
-with fun tasks shows a **Showcase** view: per task, every agent's live preview side by side (and the reference),
+with fun tasks shows a **Showcase** view: per task, every agent's live preview side by side (no reference tile: fun tasks have no reference answer),
 pass/fail from the hidden tests, and a 1-5 star rating per attempt saved with the existing notes API.
+
+UI details (CEO-approved reuse): charts use **Apache ECharts** (Apache-2.0), vendored as one file
+`benchmyagent/src/app/public/vendor/echarts/echarts.min.js` with its `LICENSE` and `NOTICE` next to it, loaded with a
+plain `<script src>` (works offline). No other UI library. Follow `docs/design-brief.md` for layout, hierarchy,
+colours and chart choices, but use ECharts for every chart instead of hand-made SVG. `/api/scenarios` returns for each
+scenario `preview`, `watchFor`, `source` and `hasSolution` so the UI can build preview URLs, show the "watch for"
+hints next to the star rating, credit the prompt source, and grey out oracle/no-op on tasks without a solution.
