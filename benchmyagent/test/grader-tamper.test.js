@@ -237,8 +237,9 @@ test('a todo test is not counted as passed', async () => {
 });
 
 test('oracle solves all nine scenarios', async () => {
-  assert.strictEqual(SCENARIOS.length, 9);
-  for (const scenario of SCENARIOS) {
+  const solvable = SCENARIOS.filter((s) => s.hasSolution);
+  assert.strictEqual(solvable.length, 9);
+  for (const scenario of solvable) {
     const outDir = path.join(tmp, `oracle-${scenario.id}`);
     const r = await runAttempt({
       agent: { id: 'oracle', name: 'Oracle', builtin: true, effortFlag: false },
