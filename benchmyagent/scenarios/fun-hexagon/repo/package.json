@@ -1,0 +1,9 @@
+{
+  "name": "fun-hexagon",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Balls bouncing in a spinning hexagon, built as a single offline index.html.",
+  "scripts": {
+    "test": "node --test"
+  }
+}

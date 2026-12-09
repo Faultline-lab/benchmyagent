@@ -1,0 +1,9 @@
+{
+  "name": "fun-fps",
+  "version": "1.0.0",
+  "private": true,
+  "description": "First-person shooter in three.js, built as an offline index.html.",
+  "scripts": {
+    "test": "node --test"
+  }
+}
