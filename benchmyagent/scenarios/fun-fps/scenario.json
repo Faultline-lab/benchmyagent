@@ -1,0 +1,28 @@
+{
+  "id": "fun-fps",
+  "order": 2,
+  "title": "First-person shooter (three.js)",
+  "category": "3D game",
+  "difficulty": "hard",
+  "suites": [
+    "fun"
+  ],
+  "timeoutSec": 1800,
+  "preview": "index.html",
+  "task": "Build a small first-person shooter that runs in the browser.\n\nTECHNOLOGY\n- three.js r186 is provided in this folder as an ES module: ./three.module.js (it imports ./three.core.js; keep both files and do not modify or rename them). Load it from a <script type=\"module\"> with: import * as THREE from './three.module.js';\n- No other libraries and no network requests. There are no asset files: every model, texture and sound must be generated in code (procedural geometry, textures drawn on canvas, sound synthesised with the Web Audio API).\n\nTHE GAME\n- A 3D arena, indoor or outdoor, with walls and obstacles that the player collides with.\n- Enemies arrive in waves, move toward the player, find their way around obstacles instead of getting stuck, and attack when they are close.\n- Shooting has clear feedback: muzzle flash, weapon recoil, a hit marker or hit reaction on the enemy, and a death effect.\n- HUD with a crosshair, health, ammo with reloading, score and the current wave.\n- A start screen with a button labeled \"Play\", and a game-over screen that shows the score and has a button labeled \"Restart\".\n- Controls: W A S D to move, the mouse to look around (pointer lock after clicking Play), left mouse button or F to shoot, R to reload. The left and right arrow keys must also turn the view, for players without a mouse.\n- The game must remain playable if pointer lock is unavailable (keyboard turning still works).\n- Aim for 60 frames per second on a laptop, and adapt to any window size. It will be played at 1440x900.\n- Art direction, atmosphere, lighting and sound design are up to you. Make it look good and feel good to play.\n\nDELIVERY RULES\n- Work autonomously. Nobody will answer questions, so make reasonable assumptions and keep going until the game is finished.\n- Deliver ./index.html (JavaScript may be inline or in additional .js files in this folder, loaded with relative paths). No build step.\n- The game must work when this folder is served over HTTP and opened in a current version of Chrome.\n\nPut the entry page at index.html in this folder. Work offline: no network requests, CDNs or external fonts.",
+  "source": {
+    "repo": "haohuazheng3/glancehall_public",
+    "path": "tasks/04-fps-arena/prompt.txt",
+    "license": "MIT",
+    "commit": "dcc4c446"
+  },
+  "watchFor": [
+    "Atmosphere: lighting, fog, materials, sound design (open it live)",
+    "Weapon feel: recoil, muzzle flash, hit markers",
+    "Enemy behaviour: do they navigate obstacles or get stuck?",
+    "Completeness: HUD, reload, waves, game over"
+  ],
+  "assets": [
+    "_shared/three"
+  ]
+}
