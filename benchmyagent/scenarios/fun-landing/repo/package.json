@@ -1,0 +1,9 @@
+{
+  "name": "fun-landing",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Landing page for Driftwood, built as a single offline index.html.",
+  "scripts": {
+    "test": "node --test"
+  }
+}

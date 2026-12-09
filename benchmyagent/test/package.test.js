@@ -90,6 +90,17 @@ test('packed package ships the app and ignores node_modules in a workspace', (t)
     assert.ok(fs.existsSync(path.join(pkgDir, 'src/app/public', file)), `src/app/public/${file} missing from tarball`);
   }
 
+  // Shared scenario assets (the fun suite's scenarios/_shared/three: three.module.js, three.core.js,
+  // THREE-LICENSE.txt) must ship with the scenarios folder, or the fun suite cannot run from the package.
+  const sharedDir = path.join(root, 'scenarios', '_shared');
+  const sharedFiles = fs.existsSync(sharedDir)
+    ? fs.readdirSync(sharedDir, { recursive: true }).filter((f) => fs.statSync(path.join(sharedDir, f)).isFile())
+    : [];
+  for (const file of sharedFiles) {
+    const rel = path.join('scenarios', '_shared', file);
+    assert.ok(fs.existsSync(path.join(pkgDir, rel)), `${rel.replaceAll('\\', '/')} missing from tarball`);
+  }
+
   // npm strips every .gitignore from the package, which is why prepareWorkspace must write one.
   assert.ok(!fs.existsSync(path.join(pkgDir, 'scenarios/lru-cache/repo/.gitignore')), 'npm no longer strips .gitignore; update this test');
 

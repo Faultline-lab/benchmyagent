@@ -10,7 +10,7 @@ You need Node.js 20 or newer and git.
 npx benchmyagent
 ```
 
-The command opens a page in your browser where you pick agents, start the run and see results.
+The command opens a page in your browser where you pick agents, start the run and see results. By default each agent builds four small web projects, and you watch them side by side in the Showcase.
 
 ## Supported agents
 
@@ -29,6 +29,10 @@ Any other CLI works with `--agent-cmd`.
 
 | Task | Type | Suite |
 | --- | --- | --- |
+| Balls bouncing in a spinning hexagon | physics toy | fun |
+| First-person shooter (three.js) | 3D game | fun |
+| Landing page for Driftwood | web page | fun |
+| One-lane MOBA (three.js) | 3D game | fun |
 | Fix a buggy pagination helper | bug fix | quick, full |
 | Implement a duration parser and formatter | implement from spec | quick, full |
 | Add LRU eviction to an existing cache | feature on existing code | quick, full |
@@ -42,7 +46,8 @@ Any other CLI works with `--agent-cmd`.
 ## How it is scored
 
 - Hidden tests run after the agent stops.
-- Solved means all hidden tests pass.
+- Solved means all hidden tests pass. For fun tasks they check the page is complete and works offline; you judge the rest in the Showcase and give each build 1 to 5 stars.
+- Fun tasks take up to 15 to 30 minutes per agent.
 - Time, tokens and cost appear when the agent reports them.
 
 ## Safety
@@ -60,4 +65,4 @@ npx benchmyagent --help
 
 ## License
 
-MIT
+MIT. Fun task prompts come from [glancehall_public](https://github.com/haohuazheng3/glancehall_public) (MIT); three.js and Apache ECharts ship with their licenses. See NOTICE.md.

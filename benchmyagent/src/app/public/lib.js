@@ -2,6 +2,14 @@
 
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+// Okabe-Ito derived, colour-blind safe. One colour per agent, assigned by column index.
+export const AGENT_COLORS = ['#0072B2', '#E69F00', '#009E73', '#D55E00', '#CC79A7', '#56B4E9', '#6D28D9', '#64748B'];
+
+export function agentColor(index) {
+  const i = Number.isInteger(index) && index >= 0 ? index : 0;
+  return AGENT_COLORS[i % AGENT_COLORS.length];
+}
+
 export const CATEGORY_LABELS = {
   passed: 'Passed',
   timeout: 'Timed out',
@@ -73,6 +81,12 @@ export function fmtPct(rate) {
   return `${Math.round(rate * 100)}%`;
 }
 
+/** Empty-chart copy: "nothing finished" and "finished but this value was not reported" are different states. */
+export function chartEmptyText(columns, missingText) {
+  const finished = (columns || []).some((c) => c && ((c.completedCount || 0) > 0 || (c.total || 0) > 0));
+  return finished ? missingText : 'No completed attempts yet.';
+}
+
 export function fmtDate(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -106,12 +120,30 @@ export function parseHash(hash) {
   if (segs[0] === 'leaderboard') {
     return { route: 'leaderboard', params };
   }
+  if (segs[0] === 'showcase') {
+    let runId = null;
+    if (segs[1]) {
+      try {
+        runId = decodeURIComponent(segs[1]);
+      } catch {
+        return { route: 'not-found', params };
+      }
+    }
+    return { route: 'showcase', runId, params };
+  }
   if (segs[0] === 'compare') {
     const ids = (params.get('ids') || '')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
     return { route: 'compare', ids, params };
+  }
+  if (segs[0] === 'runs' && segs[1] && segs[2] === 'showcase') {
+    try {
+      return { route: 'showcase', runId: decodeURIComponent(segs[1]), params };
+    } catch {
+      return { route: 'not-found', params };
+    }
   }
   if (segs[0] === 'runs' && segs[1]) {
     try {
@@ -170,6 +202,67 @@ export function buildRunHash(runId, state) {
   if (s.colB) p.set('colB', s.colB);
   const qs = p.toString();
   return `#/runs/${encodeURIComponent(runId)}${qs ? `?${qs}` : ''}`;
+}
+
+// ---------- Fun suite & Showcase helpers ----------
+
+/** A scenario with hasSolution false has no reference answer: oracle/no-op cannot run it. */
+export function scenarioHasSolution(scenario) {
+  return !(scenario && scenario.hasSolution === false);
+}
+
+/** Built-ins are unusable only when no selected task has a reference solution. */
+export function builtinsDisabled(scenarios, selectedIds) {
+  const selected = selectedIds instanceof Set ? selectedIds : new Set(selectedIds || []);
+  const chosen = (scenarios || []).filter((s) => selected.has(s.id));
+  return chosen.length > 0 && chosen.every((s) => !scenarioHasSolution(s));
+}
+
+/** Checked agent ids safe to send: a disabled built-in never reaches the run payload. */
+export function startableAgentIds(agents, selectedIds, builtinsBlocked) {
+  const selected = selectedIds instanceof Set ? selectedIds : new Set(selectedIds || []);
+  return (agents || [])
+    .filter((a) => selected.has(a.id) && !(builtinsBlocked && a.builtin))
+    .map((a) => a.id);
+}
+
+export function defaultSuite(scenarios) {
+  const suites = new Set();
+  for (const s of scenarios || []) for (const name of s.suites || []) suites.add(name);
+  if (suites.has('fun')) return 'fun';
+  if (suites.has('quick')) return 'quick';
+  if (suites.has('full')) return 'full';
+  return [...suites][0] || 'all';
+}
+
+/** Sandboxed preview URL: origin + runId + encoded site path segments. */
+export function previewUrl(previewOrigin, runId, sitePath) {
+  if (!previewOrigin || !runId || !sitePath) return null;
+  const segments = String(sitePath)
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((s) => s && s !== '.' && s !== '..')
+    .map((s) => encodeURIComponent(s));
+  if (!segments.length) return null;
+  return `${String(previewOrigin).replace(/\/+$/, '')}/${encodeURIComponent(String(runId))}/${segments.join('/')}`;
+}
+
+/** Star ratings arrive as numbers, JSON strings or stale up/down notes; only 1-5 is a rating. */
+export function validRating(value) {
+  const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  return Number.isInteger(n) && n >= 1 && n <= 5 ? n : null;
+}
+
+/** Notes API payload: agent id, scenario id, integer rep, 1-5 rating (null clears), comment always a string. */
+export function notePayload(agent, scenario, rep, rating, comment = '') {
+  const n = Number(rep);
+  return {
+    agent: String(agent),
+    scenario: String(scenario),
+    rep: Number.isInteger(n) && n >= 1 ? n : 1,
+    rating: validRating(rating),
+    comment: typeof comment === 'string' ? comment : '',
+  };
 }
 
 // ---------- SSE Event Reducer & Run Hydration ----------

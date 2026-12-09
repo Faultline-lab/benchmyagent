@@ -7,7 +7,7 @@ const readline = require('node:readline');
 const { c, fmtDuration, fmtCost, timestampId, openInBrowser } = require('./util');
 const { detectAgents, parseCustomAgent, findBuiltin, knownAgentIds, AGENTS } = require('./agents');
 const { loadScenarios, selectScenarios } = require('./scenarios');
-const { runBenchmark, renderReferences, CATEGORY_LABEL } = require('./runner');
+const { runBenchmark, planJobs, renderReferences, CATEGORY_LABEL } = require('./runner');
 const { summarize, printSummary, writeReports } = require('./report');
 
 const VERSION = require('../package.json').version;
@@ -31,7 +31,7 @@ ${c.bold('App options')}
 
 ${c.bold('Run options')}
   --agents <ids>         Comma list, e.g. claude,codex  ("all" = every installed agent)
-  --suite <name>         quick (3 tasks, default), full (6 tasks) or visual (3 simulations you can see)
+  --suite <name>         fun (4 build-something tasks), quick (3 tasks, default for run), full (6 tasks) or visual (3 simulations)
   --scenarios <ids>      Run specific scenarios instead of a suite
   --repeat <n>           Run each task n times to measure reliability (default 1)
   --timeout <sec>        Per-task time limit (default: per scenario, 7-9 min)
@@ -274,12 +274,14 @@ async function chooseAgents(detected, opts) {
 async function chooseSuite(opts) {
   if (opts.suite || opts.scenarios || !interactive() || opts.yes) return opts.suite || 'quick';
   console.log('');
-  console.log(`  ${c.bold('[1]')} quick  ${c.dim('3 tasks · a few minutes per agent')}`);
-  console.log(`  ${c.bold('[2]')} full   ${c.dim('6 tasks · bug fixes, features, multi-file, edge cases')}`);
-  console.log(`  ${c.bold('[3]')} visual ${c.dim('3 simulations · see what each agent built as a picture')}`);
+  console.log(`  ${c.bold('[1]')} fun    ${c.dim('4 build-something tasks · game, 3D scene, landing page, particles')}`);
+  console.log(`  ${c.bold('[2]')} quick  ${c.dim('3 tasks · a few minutes per agent')}`);
+  console.log(`  ${c.bold('[3]')} full   ${c.dim('6 tasks · bug fixes, features, multi-file, edge cases')}`);
+  console.log(`  ${c.bold('[4]')} visual ${c.dim('3 simulations · see what each agent built as a picture')}`);
   const ans = await ask(`\n  Which suite? ${c.dim('(Enter = quick)')} `);
-  if (ans === '2' || ans.toLowerCase() === 'full') return 'full';
-  if (ans === '3' || ans.toLowerCase() === 'visual') return 'visual';
+  if (ans === '1' || ans.toLowerCase() === 'fun') return 'fun';
+  if (ans === '3' || ans.toLowerCase() === 'full') return 'full';
+  if (ans === '4' || ans.toLowerCase() === 'visual') return 'visual';
   return 'quick';
 }
 
@@ -328,11 +330,24 @@ async function cmdRun(opts, events = () => {}) {
     ids: opts.scenarios ? opts.scenarios.split(',').map((s) => s.trim()).filter(Boolean) : null,
   });
 
-  const runs = agents.length * scenarios.length * repeat;
+  const plan = planJobs(agents, scenarios, repeat);
+  const runs = plan.reduce((n, p) => n + p.jobs.length, 0);
+  if (!runs) {
+    throw new Error(
+      'Nothing to run: the built-in oracle and no-op agents only run on scenarios that have a solution folder. Pick a real agent or a scenario with a solution.'
+    );
+  }
   const realAgents = agents.filter((a) => !a.builtin);
   console.log('');
   console.log(`  ${c.bold('Plan')}  ${agents.map((a) => a.name).join(', ')}`);
-  console.log(`        ${scenarios.length} scenarios × ${repeat} run${repeat > 1 ? 's' : ''} = ${runs} attempts${realAgents.length ? c.dim(`  (roughly ${scenarios.length * repeat}–${scenarios.length * repeat * 3} min; agents run in parallel)`) : ''}`);
+  for (const { agent, jobs } of plan) {
+    if (!jobs.length) console.log(c.dim(`        note: ${agent.name} skipped, none of the selected scenarios has a solution folder`));
+  }
+  // With skipped built-ins the scenario × repeat product no longer adds up, so show the real count alone.
+  const planned = plan.some((p) => !p.jobs.length)
+    ? `${runs} attempt${runs === 1 ? '' : 's'}`
+    : `${scenarios.length} scenarios × ${repeat} run${repeat > 1 ? 's' : ''} = ${runs} attempts`;
+  console.log(`        ${planned}${realAgents.length ? c.dim(`  (roughly ${scenarios.length * repeat}–${scenarios.length * repeat * 3} min; agents run in parallel)`) : ''}`);
   if (realAgents.length) {
     console.log('');
     console.log(c.yellow('  ⚠ Agents run with auto-approve (e.g. --dangerously-skip-permissions) inside a temporary'));

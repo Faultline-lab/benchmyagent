@@ -1,0 +1,9 @@
+{
+  "name": "fun-moba",
+  "version": "1.0.0",
+  "private": true,
+  "description": "One-lane MOBA in three.js, built as an offline index.html.",
+  "scripts": {
+    "test": "node --test"
+  }
+}

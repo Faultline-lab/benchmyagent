@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
+### Added
+
+- Fun suite, the default in the browser app: four web projects (hexagon physics, three.js shooter, Driftwood landing page, three.js MOBA) with prompts reused from glancehall_public (MIT).
+- Showcase view: every agent's build runs live, side by side, in sandboxed previews on a separate local origin, with what-to-look-for hints and a 1-5 star rating.
+- Scenarios can share assets (three.js r186 ships once); they are copied into the workspace and left out of the diff.
+
+### Changed
+
+- Redesigned app UI with Apache ECharts charts: winner card, headline metrics, sorted bars with values, solve rate vs cost and vs time.
+- Oracle and no-op only run on tasks that have a reference solution.
+- Star ratings (1-5) are accepted by the notes API, including for custom agents.
+
 ## [0.2.1] - 2026-12-08
 
 ### Changed

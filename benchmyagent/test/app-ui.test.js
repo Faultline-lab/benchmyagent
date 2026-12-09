@@ -66,8 +66,10 @@ test('public assets exist, have no token meta, no innerHTML, no external URLs, n
 
   const files = listPublicFiles(PUBLIC_DIR);
   for (const file of files) {
-    const content = fs.readFileSync(file, 'utf8');
     const rel = path.relative(PUBLIC_DIR, file);
+    // Third-party vendor code is audited by licence, not by our source rules.
+    if (rel.split(path.sep)[0] === 'vendor') continue;
+    const content = fs.readFileSync(file, 'utf8');
 
     // No external URLs (http://, https://, or protocol-relative // in quotes); W3C SVG XML namespace is not a network URL
     const withoutSvgNs = content.replace(/http:\/\/www\.w3\.org\/2000\/svg/g, '');
@@ -83,6 +85,21 @@ test('public assets exist, have no token meta, no innerHTML, no external URLs, n
       assert.equal(/\sstyle\s*=/.test(content), false, `${rel} must not embed style= attributes`);
     }
   }
+
+  // ECharts is vendored with its licence, and loaded as a plain script before the app module.
+  const echartsDir = path.join(PUBLIC_DIR, 'vendor', 'echarts');
+  for (const name of ['echarts.min.js', 'LICENSE', 'NOTICE']) {
+    assert.ok(fs.existsSync(path.join(echartsDir, name)), `Missing vendored asset vendor/echarts/${name}`);
+  }
+  const echartsJs = fs.readFileSync(path.join(echartsDir, 'echarts.min.js'), 'utf8');
+  assert.ok(echartsJs.length > 500000, 'echarts.min.js must be the real distribution bundle');
+  assert.match(fs.readFileSync(path.join(echartsDir, 'LICENSE'), 'utf8'), /Apache License/i);
+  const echartsTag = indexHtml.indexOf('vendor/echarts/echarts.min.js');
+  const appTag = indexHtml.indexOf('app.js');
+  assert.ok(echartsTag !== -1, 'index.html must load vendor/echarts/echarts.min.js');
+  assert.ok(appTag !== -1 && echartsTag < appTag, 'ECharts must load before app.js');
+  const chartsJs = fs.readFileSync(path.join(PUBLIC_DIR, 'charts.js'), 'utf8');
+  assert.match(chartsJs, /echarts/i, 'charts.js must render with ECharts');
 
   const appJs = fs.readFileSync(path.join(PUBLIC_DIR, 'app.js'), 'utf8');
   assert.match(appJs, /X-Benchmyagent-Token/, 'app.js must send X-Benchmyagent-Token header on POST');
@@ -910,12 +927,11 @@ async function mountApp({ hash = '#/runs', routes = {}, platform = 'Win32', toke
     .replace(/^import\s+[\s\S]*?from\s+['"][^'"]+['"];\s*/gm, '')
     .replace(/^export\s+(?=(?:async\s+)?function)/gm, '');
   const chartsMod = { exports: {} };
-  vm.runInNewContext(`${chartsCode}\nmodule.exports = { renderHeadToHeadChart, renderPassRateChart, renderTimeDistChart };`, {
+  vm.runInNewContext(`${chartsCode}\nmodule.exports = { renderSolveRateChart, renderCostChart, renderTimeChart, renderSolveVsCostChart, renderSolveVsTimeChart, refreshChartTheme };`, {
     module: chartsMod,
     exports: chartsMod.exports,
     document: dom.document,
-    fmtDuration: lib.fmtDuration,
-    fmtPct: lib.fmtPct,
+    ...lib,
     Math,
     Number,
     String,
@@ -1521,7 +1537,7 @@ test('UI (12), (13), (14) / M14: contrast >= 4.5:1 from CSS tokens in both theme
   // L6: small screens get 16px inputs and horizontally scrollable charts.
   assert.match(css, /\.chart-scroll\s*\{[^}]*overflow-x:\s*auto/);
   assert.match(css, /@media \(max-width: 600px\)[\s\S]*?font-size:\s*16px/);
-  assert.match(css, /@media \(max-width: 600px\)[\s\S]*?\.chart-svg\s*\{\s*min-width:\s*440px/);
+  assert.match(css, /@media \(max-width: 600px\)[\s\S]*?\.chart-host\s*\{\s*min-width:\s*440px/);
 });
 
 // ---------- RC review findings (H1, M1-M16, L3, L7, L9, L10) ----------
@@ -2014,7 +2030,7 @@ test('M12: attempt tabs are a keyboard tab pattern and arrow keys do not switch 
   assert.equal(mounted.document.getElementById('rep-label').textContent, '1 / 2');
 });
 
-test('M13: chart accessible names carry values, scatter has a Y-axis label and legend', async () => {
+test('M13: chart cards carry values, direction labels and accessible summaries', async () => {
   const mounted = await mountApp({
     hash: '#/runs/run-m13',
     routes: {
@@ -2031,8 +2047,8 @@ test('M13: chart accessible names carry values, scatter has a Y-axis label and l
           ],
           scenarios: [{ id: 's', title: 'S' }],
           attempts: [
-            { agent: 'a', scenario: 's', rep: 1, passed: true, category: 'passed', durationMs: 1000 },
-            { agent: 'b', scenario: 's', rep: 1, passed: false, category: 'tests_failed', durationMs: 2000 },
+            { agent: 'a', scenario: 's', rep: 1, passed: true, category: 'passed', durationMs: 1000, usage: { costUsd: 0.01 } },
+            { agent: 'b', scenario: 's', rep: 1, passed: false, category: 'tests_failed', durationMs: 2000, usage: { costUsd: 0.02 } },
           ],
           references: {},
         },
@@ -2040,13 +2056,88 @@ test('M13: chart accessible names carry values, scatter has a Y-axis label and l
       },
     },
   });
-  const svgs = mounted.mainEl.querySelectorAll('svg');
-  const labels = svgs.map((s) => s.getAttribute('aria-label'));
-  assert.ok(labels.some((l) => l.includes('95 percent confidence intervals') && l.includes('100%')), labels.join('\n'));
-  assert.ok(labels.some((l) => l.includes('Duration scatter') && l.includes('Alpha')), labels.join('\n'));
-  const texts = mounted.mainEl.querySelectorAll('text').map((t) => t.textContent);
-  assert.ok(texts.includes('Beta time'), 'scatter Y axis must be labelled');
-  assert.ok(mounted.mainEl.querySelector('.chart-legend').textContent.includes('Both passed all'));
+  const cards = mounted.mainEl.querySelectorAll('.chart-card');
+  assert.equal(cards.length, 5, 'three bar charts and two scatters must render');
+  const hosts = mounted.mainEl.querySelectorAll('.chart-host');
+  const labels = hosts.map((h) => h.getAttribute('aria-label'));
+  assert.ok(labels.some((l) => l.includes('Solve Rate') && l.includes('100%')), labels.join('\n'));
+  assert.ok(labels.some((l) => l.includes('Solve Rate vs Cost') && l.includes('Alpha')), labels.join('\n'));
+  const text = mounted.mainEl.textContent;
+  assert.ok(text.includes('Higher is better'), 'charts must state direction');
+  assert.ok(text.includes('Lower is better'), 'charts must state direction');
+  assert.ok(text.includes('Best Overall'), 'winner card must render');
+});
+
+test('M13b: showcase embeds sandboxed previews and saves 1-5 star ratings', async () => {
+  const mounted = await mountApp({
+    hash: '#/runs/run-show/showcase',
+    routes: {
+      '/api/runs': [{ id: 'run-show', name: 'Fun Run', status: 'done' }],
+      '/api/info': { version: '0.2.1', previewOrigin: 'http://127.0.0.1:5999' },
+      '/api/scenarios': [
+        {
+          id: 'fun-hexagon',
+          title: 'Balls in a hexagon',
+          category: 'physics',
+          suites: ['fun'],
+          preview: 'index.html',
+          hasSolution: false,
+          watchFor: ['Does it bounce?'],
+          source: { repo: 'haohuazheng3/glancehall_public', path: 'tasks/03-hexagon-physics/prompt.txt', license: 'MIT', commit: 'dcc4c446' },
+        },
+      ],
+      '/api/runs/run-show': {
+        status: 'done',
+        name: 'Fun Run',
+        report: {
+          runId: 'run-show',
+          config: { repeat: 1 },
+          agents: [{ id: 'claude', name: 'Claude Code', model: 'sonnet' }],
+          scenarios: [{ id: 'fun-hexagon', title: 'Balls in a hexagon' }],
+          attempts: [
+            {
+              agent: 'claude',
+              scenario: 'fun-hexagon',
+              rep: 1,
+              passed: true,
+              category: 'passed',
+              durationMs: 20000,
+              usage: { costUsd: 0.5 },
+              files: { site: 'attempts/fun-hexagon/site/index.html' },
+            },
+          ],
+          references: {},
+        },
+        notes: [],
+      },
+      '/api/runs/run-show/notes': { ok: true },
+    },
+  });
+  await mounted.flush(200);
+  const frame = mounted.mainEl.querySelector('iframe');
+  assert.ok(frame, 'showcase must embed a preview iframe');
+  assert.equal(frame.getAttribute('sandbox'), 'allow-scripts allow-pointer-lock');
+  assert.equal(frame.getAttribute('src'), 'http://127.0.0.1:5999/run-show/attempts/fun-hexagon/site/index.html');
+  assert.ok(mounted.mainEl.textContent.includes('What to look for: Does it bounce?'));
+  assert.ok(mounted.mainEl.textContent.includes('MIT'), 'prompt source credit must render');
+
+  const four = mounted.mainEl.querySelectorAll('button').find((b) => b.getAttribute('aria-label') === 'Rate 4 stars');
+  assert.ok(four, 'five star buttons must render');
+  four.click();
+  await mounted.flush(200);
+  const posts = mounted.fetchCalls.filter((c) => c.url === '/api/runs/run-show/notes' && c.options.method === 'POST');
+  assert.equal(posts.length, 1);
+  assert.equal(JSON.parse(posts[0].options.body).rating, 4);
+});
+
+test('M13c: #/showcase lists finished runs and links into a run', async () => {
+  const mounted = await mountApp({
+    hash: '#/showcase',
+    routes: { '/api/runs': [{ id: 'r1', name: 'Run One', status: 'done', startedAt: '2026-12-01T10:00:00Z', agents: [{ id: 'claude', name: 'Claude' }] }] },
+  });
+  await mounted.flush(200);
+  const link = mounted.mainEl.querySelectorAll('a').find((a) => a.getAttribute('href') === '#/runs/r1/showcase');
+  assert.ok(link, 'showcase index must link each finished run');
 });
 
 test('M15: Enter never starts a run; Start needs a click and a confirm naming agents, attempts and quota', async () => {

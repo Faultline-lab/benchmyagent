@@ -14,6 +14,13 @@ const { detectWebLookup } = require('./websearch');
 const GIT_ID = ['-c', 'user.email=bench@benchmyagent.local', '-c', 'user.name=benchmyagent', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false'];
 const RENDER_TIMEOUT_MS = 30000;
 
+const SITE_EXTENSIONS = new Set([
+  '.html', '.htm', '.css', '.js', '.mjs', '.json', '.svg', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.txt', '.woff', '.woff2',
+]);
+const SITE_MAX_FILES = 300;
+const SITE_MAX_BYTES = 10 * 1024 * 1024;
+const SITE_SKIP_DIRS = new Set(['node_modules', '.git', 'hidden']);
+
 function gradeEnv() {
   const env = { ...process.env, NODE_OPTIONS: '' };
   delete env.NODE_TEST_CONTEXT;
@@ -24,11 +31,16 @@ function git(cwd, args) {
   return runSync('git', [...GIT_ID, ...args], { cwd, maxBuffer: 32 * 1024 * 1024 });
 }
 
-/** Creates an isolated copy of the scenario's starting snapshot, with a git baseline. */
+/**
+ * Creates an isolated copy of the scenario's starting snapshot, with a git baseline.
+ * Shared assets (e.g. _shared/three) are copied in before the baseline commit, so the agent starts with
+ * them as given files: they never show in its diff or changed-files count.
+ */
 function prepareWorkspace(scenario, workspace) {
   rmrf(workspace);
   fs.mkdirSync(workspace, { recursive: true });
   fs.cpSync(path.join(scenario.dir, 'repo'), workspace, { recursive: true });
+  for (const dir of scenario.assetDirs || []) fs.cpSync(dir, workspace, { recursive: true });
   fs.writeFileSync(path.join(workspace, 'TASK.md'), `# Task: ${scenario.title}\n\n${scenario.task.trim()}\n`);
   // npm strips .gitignore from packages, so installed copies lose the scenario's ignore file and an agent's
   // node_modules would count as its changes. Write one before the baseline commit.
@@ -37,6 +49,59 @@ function prepareWorkspace(scenario, workspace) {
   git(workspace, ['init', '-q']);
   git(workspace, ['add', '-A']);
   git(workspace, ['commit', '-q', '-m', 'initial commit']);
+}
+
+/**
+ * Copies the built site out of the workspace so it can be previewed after the workspace is gone.
+ * Agent output is untrusted: only known page assets, never symlinks, capped at 300 files and 10 MB.
+ * Returns { site: relative path to the entry file, or null, truncated } and never throws.
+ */
+function captureSite(workspace, siteDir, preview, outDir) {
+  let files = 0;
+  let bytes = 0;
+  let truncated = false;
+  const walk = (relative) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(path.join(workspace, relative), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (truncated) return;
+      if (entry.name.startsWith('.')) continue;
+      const next = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (!SITE_SKIP_DIRS.has(entry.name)) walk(next);
+        continue;
+      }
+      if (!entry.isFile() || !SITE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
+      const source = path.join(workspace, next);
+      let size;
+      try {
+        size = fs.statSync(source).size;
+      } catch {
+        continue;
+      }
+      if (files >= SITE_MAX_FILES || bytes + size > SITE_MAX_BYTES) {
+        truncated = true;
+        return;
+      }
+      fs.mkdirSync(path.dirname(path.join(siteDir, next)), { recursive: true });
+      fs.copyFileSync(source, path.join(siteDir, next));
+      files += 1;
+      bytes += size;
+    }
+  };
+  try {
+    walk('');
+    const entry = path.join(siteDir, ...preview.split('/'));
+    if (!fs.statSync(entry).isFile()) return { site: null, truncated };
+    return { site: path.relative(outDir, entry).replace(/\\/g, '/'), truncated };
+  } catch {
+    return { site: null, truncated: false };
+  }
 }
 
 function captureDiff(workspace) {
@@ -334,6 +399,9 @@ async function runAttempt({ agent, scenario, rep, workRoot, outDir, timeoutSec, 
   fs.writeFileSync(path.join(attemptDir, `${slug}.grade.txt`), tests.output);
 
   const picture = await renderPicture(scenario, workspace, path.join(attemptDir, `${slug}.render.${scenario.render}`));
+  const site = scenario.preview
+    ? captureSite(workspace, path.join(attemptDir, slug, 'site'), scenario.preview, outDir)
+    : { site: null, truncated: false };
   const webLookup = agent.builtin ? { detected: false, evidence: [] } : detectWebLookup(`${agentResult.stdout || ''}\n${agentResult.stderr || ''}`);
 
   rmrf(workspace);
@@ -369,7 +437,9 @@ async function runAttempt({ agent, scenario, rep, workRoot, outDir, timeoutSec, 
       log: path.relative(outDir, logFile).replace(/\\/g, '/'),
       diff: path.relative(outDir, diffFile).replace(/\\/g, '/'),
       render: picture.file ? path.relative(outDir, picture.file).replace(/\\/g, '/') : null,
+      site: site.site,
     },
+    siteTruncated: site.truncated,
   };
 }
 
@@ -385,6 +455,25 @@ async function renderPicture(scenario, workspace, outFile) {
   const detail = r.timedOut ? `timed out after ${RENDER_TIMEOUT_MS / 1000}s` : `exited with code ${r.code}`;
   const lastLine = String(r.stderr || '').trim().split('\n').filter(Boolean).slice(-1)[0] || '';
   return { file: null, error: `render ${detail}${lastLine ? `: ${lastLine.slice(0, 200)}` : ''}` };
+}
+
+/**
+ * The attempts a run will actually make, per agent.
+ * Built-in agents (oracle, no-op) only have something to do where a solution folder exists, so those
+ * jobs are left out entirely instead of recording a meaningless attempt.
+ */
+function planJobs(agents, scenarios, repeat) {
+  return agents.map((agent) => {
+    const jobs = [];
+    for (let rep = 1; rep <= repeat; rep++) {
+      for (const scenario of scenarios) {
+        const hasSolution = typeof scenario.hasSolution === 'boolean' ? scenario.hasSolution : fs.existsSync(path.join(scenario.dir, 'solution'));
+        if (agent.builtin && !hasSolution) continue;
+        jobs.push({ agent, scenario, rep });
+      }
+    }
+    return { agent, jobs };
+  });
 }
 
 /**
@@ -416,12 +505,14 @@ async function runBenchmark({ agents, scenarios, repeat, timeoutSec, models = {}
 
 async function runQueues({ agents, scenarios, repeat, timeoutSec, models = {}, efforts = {}, outDir, workRoot, parallel, onProgress, onLine }) {
   const results = [];
-  const queues = agents.map((agent) => {
-    const jobs = [];
-    for (let rep = 1; rep <= repeat; rep++) for (const scenario of scenarios) jobs.push({ agent, scenario, rep });
-    return jobs;
-  });
+  const queues = planJobs(agents, scenarios, repeat).map((entry) => entry.jobs);
   const total = queues.reduce((n, q) => n + q.length, 0);
+  if (!total) {
+    throw new Error(
+      'Nothing to run: the built-in oracle and no-op agents only run on scenarios that have a solution folder, ' +
+        'and none of the selected scenarios has one. Pick a real agent or a scenario with a solution.'
+    );
+  }
   let finished = 0;
 
   const worker = async (jobs) => {
@@ -462,15 +553,19 @@ async function runQueues({ agents, scenarios, repeat, timeoutSec, models = {}, e
 async function renderReferences(scenarios, outDir) {
   const refs = {};
   for (const scenario of scenarios) {
-    if (!scenario.render || !fs.existsSync(path.join(scenario.dir, 'solution'))) continue;
+    if (!scenario.render && !scenario.preview) continue;
+    if (!fs.existsSync(path.join(scenario.dir, 'solution'))) continue;
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-ref-'));
     try {
       fs.cpSync(path.join(scenario.dir, 'repo'), workspace, { recursive: true });
       fs.cpSync(path.join(scenario.dir, 'solution'), workspace, { recursive: true });
-      const dir = path.join(outDir, 'reference');
-      fs.mkdirSync(dir, { recursive: true });
-      const picture = await renderPicture(scenario, workspace, path.join(dir, `${scenario.id}.render.${scenario.render}`));
-      if (picture.file) refs[scenario.id] = path.relative(outDir, picture.file).replace(/\\/g, '/');
+      if (scenario.preview) captureSite(workspace, path.join(outDir, 'reference', scenario.id, 'site'), scenario.preview, outDir);
+      if (scenario.render) {
+        const dir = path.join(outDir, 'reference');
+        fs.mkdirSync(dir, { recursive: true });
+        const picture = await renderPicture(scenario, workspace, path.join(dir, `${scenario.id}.render.${scenario.render}`));
+        if (picture.file) refs[scenario.id] = path.relative(outDir, picture.file).replace(/\\/g, '/');
+      }
     } finally {
       rmrf(workspace);
     }
@@ -478,4 +573,4 @@ async function renderReferences(scenarios, outDir) {
   return refs;
 }
 
-module.exports = { runBenchmark, runAttempt, renderReferences, parseTap, classify, expectedTests, CATEGORY_LABEL };
+module.exports = { runBenchmark, planJobs, runAttempt, renderReferences, captureSite, parseTap, classify, expectedTests, CATEGORY_LABEL };

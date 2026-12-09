@@ -9,6 +9,9 @@ const { openInBrowser } = require('../util');
 const { AGENTS, BUILTIN, detectAgents } = require('../agents');
 const { loadScenarios } = require('../scenarios');
 const { createStore, validRunId, EFFORT_LEVELS, readCompleteLines, lineOffset } = require('./runs');
+const { startPreview } = require('./preview');
+
+const VERSION = require('../../package.json').version;
 
 const MAX_BODY = 64 * 1024;
 const MAX_SSE_CLIENTS = 64;
@@ -121,6 +124,7 @@ async function start(options = {}) {
   const clients = new Set();
   const streams = new Set();
   let port = 0;
+  let previewOrigin = null;
 
   const agentIds = new Set([...AGENTS, ...BUILTIN].map((a) => a.id));
   const scenarioIds = new Set(loadScenarios().map((s) => s.id));
@@ -241,12 +245,17 @@ async function start(options = {}) {
     };
   }
 
-  function validateNote(body) {
-    if (typeof body.agent !== 'string' || !agentIds.has(body.agent)) return { error: 'Unknown agent' };
-    if (typeof body.scenario !== 'string' || !scenarioIds.has(body.scenario)) return { error: 'Unknown scenario' };
-    if (!Number.isInteger(body.rep) || body.rep < 1 || body.rep > 20) return { error: 'rep must be a whole number from 1 to 20' };
+  // Validate against the run itself: custom agents and CLI-only runs never appear in
+  // agentIds/scenarioIds, and a note must name an attempt the run actually contains.
+  function validateNote(body, run) {
+    if (typeof body.agent !== 'string' || !run.agents.some((a) => a.id === body.agent)) return { error: 'Unknown agent' };
+    if (typeof body.scenario !== 'string' || !run.scenarios.includes(body.scenario)) return { error: 'Unknown scenario' };
+    if (!Number.isInteger(body.rep) || body.rep < 1 || body.rep > run.repeat) return { error: `rep must be a whole number from 1 to ${run.repeat}` };
     const rating = body.rating === undefined ? null : body.rating;
-    if (rating !== null && rating !== 'up' && rating !== 'down') return { error: "rating must be 'up', 'down' or null" };
+    const stars = Number.isInteger(rating) && rating >= 1 && rating <= 5;
+    if (rating !== null && rating !== 'up' && rating !== 'down' && !stars) {
+      return { error: "rating must be a 1-5 star number, 'up', 'down' or null" };
+    }
     const comment = body.comment === undefined ? '' : body.comment;
     if (typeof comment !== 'string' || comment.length > MAX_COMMENT) return { error: 'comment must be a string of at most 2000 characters' };
     return { note: { agent: body.agent, scenario: body.scenario, rep: body.rep, rating, comment } };
@@ -290,7 +299,10 @@ async function start(options = {}) {
     const headers = {
       'Content-Type': contentType(real),
       'Content-Length': stat.size,
-      'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'",
+      // The Showcase iframes agent-built pages from the separate preview origin.
+      'Content-Security-Policy': previewOrigin
+        ? `default-src 'self'; frame-src ${previewOrigin} ${previewOrigin.replace('127.0.0.1', 'localhost')}; frame-ancestors 'none'`
+        : "default-src 'self'; frame-ancestors 'none'",
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
     };
@@ -405,6 +417,10 @@ async function start(options = {}) {
       const queryAllowed = /^\/api\/runs\/[^/]+\/(?:events|files(?:\/|$))/.test(pathname);
       if (!authorized(req, res, queryAllowed ? searchParams.get('token') : null)) return;
     }
+    if (pathname === '/api/info') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Method not allowed');
+      return sendJson(res, 200, { version: VERSION, previewOrigin });
+    }
     if (pathname === '/api/agents') {
       if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'Method not allowed');
       return sendJson(res, 200, agentRows());
@@ -421,6 +437,10 @@ async function start(options = {}) {
           difficulty: s.difficulty,
           render: s.render || null,
           suites: s.suites,
+          preview: s.preview,
+          watchFor: s.watchFor,
+          source: s.source,
+          hasSolution: s.hasSolution,
         }))
       );
     }
@@ -486,7 +506,9 @@ async function start(options = {}) {
     if (tail === 'notes') {
       if (req.method !== 'POST') return fail(res, 405, 'Method not allowed');
       return readBody(req, res, (body) => {
-        const checked = validateNote(body);
+        const detail = store.get(id);
+        if (!detail) return fail(res, 404, 'Unknown run');
+        const checked = validateNote(body, detail.run);
         if (checked.error) return fail(res, 400, checked.error);
         store.setNote(id, checked.note);
         return sendJson(res, 200, { ok: true });
@@ -517,6 +539,15 @@ async function start(options = {}) {
 
   const url = `http://127.0.0.1:${port}`;
   const openUrl = `${url}/?token=${encodeURIComponent(token)}`;
+  let preview;
+  try {
+    preview = await startPreview({ dir, appPort: port });
+  } catch (err) {
+    server.close();
+    if (server.closeAllConnections) server.closeAllConnections();
+    throw err;
+  }
+  previewOrigin = preview.origin;
   if (options.open) openInBrowser(openUrl);
 
   return {
@@ -556,6 +587,7 @@ async function start(options = {}) {
             })
         )
       );
+      await preview.close();
     },
   };
 }
